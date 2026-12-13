@@ -400,8 +400,16 @@ pub(super) fn is_library_folder(item: &MediaItem) -> bool {
 }
 
 /// Discovery and grouping must agree on which folders can back a virtual ID.
+/// Jellyfin's "Mixed Movies and Shows" libraries are `CollectionFolder` items
+/// with an omitted `CollectionType`, which map to `"mixed"`.
 pub(super) fn library_metadata(item: &MediaItem) -> Option<(&str, &str)> {
-    let kind = item.collection_type.as_ref()?.as_str().trim();
+    let kind = match item.collection_type.as_ref() {
+        Some(collection_type) => collection_type.as_str().trim(),
+        None if item.item_type == BaseItemKind::CollectionFolder => {
+            crate::libraries::service::MIXED_COLLECTION_TYPE
+        }
+        None => return None,
+    };
     let name = item.name.as_deref()?.trim();
     (is_library_folder(item) && !item.id.trim().is_empty() && !kind.is_empty() && !name.is_empty())
         .then_some((kind, name))
@@ -425,6 +433,19 @@ mod tests {
             crate::libraries::service::automatic_library_key(kind, name),
             "movies:anime"
         );
+    }
+
+    #[test]
+    fn mixed_collection_folder_without_collection_type_maps_to_mixed() {
+        let mut item: MediaItem = serde_json::from_value(serde_json::json!({
+            "Id": "anime-id",
+            "Type": "CollectionFolder",
+        }))
+        .unwrap();
+        item.name = Some("Anime".to_string());
+        let (kind, name) = library_metadata(&item).unwrap();
+        assert_eq!(kind, crate::libraries::service::MIXED_COLLECTION_TYPE);
+        assert_eq!(name, "Anime");
     }
 
     #[test]
