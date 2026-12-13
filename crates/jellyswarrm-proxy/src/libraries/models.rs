@@ -27,7 +27,8 @@ pub(crate) fn collection_types_compatible(group_type: Option<&str>, library_type
         return true;
     };
     group_type.eq_ignore_ascii_case(library_type)
-        || (is_video_collection_type(group_type) && is_video_collection_type(library_type))
+        || (group_type.eq_ignore_ascii_case(MIXED_COLLECTION_TYPE)
+            && is_video_collection_type(library_type))
 }
 
 pub(crate) fn merged_group_collection_type(current: Option<&str>, added: &str) -> Option<String> {
@@ -42,9 +43,7 @@ pub(crate) fn merged_group_collection_type(current: Option<&str>, added: &str) -
     else {
         return Some(added);
     };
-    if current == added {
-        Some(current)
-    } else if is_video_collection_type(&current) && is_video_collection_type(&added) {
+    if current == MIXED_COLLECTION_TYPE && is_video_collection_type(&added) {
         Some(MIXED_COLLECTION_TYPE.to_string())
     } else {
         Some(current)
@@ -157,6 +156,21 @@ pub(crate) struct DiscoveredLibrary {
     pub(crate) original_library_id: String,
     pub(crate) name: String,
     pub(crate) collection_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserServerLibraryPolicy {
+    pub(crate) allow_all_libraries: bool,
+    pub(crate) allowed_library_ids: std::collections::HashSet<String>,
+}
+
+impl Default for UserServerLibraryPolicy {
+    fn default() -> Self {
+        Self {
+            allow_all_libraries: true,
+            allowed_library_ids: std::collections::HashSet::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -191,21 +191,19 @@ impl FederatedUserService {
         mapping_key: &HashedPassword,
     ) -> ServerSyncResult {
         let status = if create_if_missing {
-            let (client, remote_id) = match self
-                .lookup_user(server, admin_key, mapped_username)
-                .await
-            {
-                Ok(found) => found,
-                Err(result) => {
-                    if matches!(result.status, SyncStatus::Skipped) {
-                        warn!(
-                            "Skipping sync for server {}: No admin credentials configured",
-                            server.name
-                        );
+            let (client, remote_id) =
+                match self.lookup_user(server, admin_key, mapped_username).await {
+                    Ok(found) => found,
+                    Err(result) => {
+                        if matches!(result.status, SyncStatus::Skipped) {
+                            warn!(
+                                "Skipping sync for server {}: No admin credentials configured",
+                                server.name
+                            );
+                        }
+                        return result;
                     }
-                    return result;
-                }
-            };
+                };
             if let Some(id) = remote_id {
                 let Ok(user_client) =
                     JellyfinClient::new(server.url.as_str(), crate::config::CLIENT_INFO.clone())
@@ -278,7 +276,13 @@ impl FederatedUserService {
 
         match self
             .user_authorization
-            .add_server_mapping(user_id, server, mapped_username, password, Some(mapping_key))
+            .add_server_mapping(
+                user_id,
+                server,
+                mapped_username,
+                password,
+                Some(mapping_key),
+            )
             .await
         {
             Ok(_) => ServerSyncResult::new(server, status, None),

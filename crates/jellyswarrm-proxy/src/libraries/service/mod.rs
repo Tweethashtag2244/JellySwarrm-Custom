@@ -29,7 +29,8 @@ pub(crate) use super::models::{
     collection_types_compatible, effective_group_collection_type, merged_group_collection_type,
     normalize_discovered_collection_type, AssignLibraryError, AutomaticVirtualLibrary,
     DiscoveredLibrary, LibraryGroup, LibraryGroupMemberRecord, ResolvedVirtualLibrary,
-    VirtualLibraryAccessScope, VirtualLibraryResolution, MIXED_COLLECTION_TYPE,
+    UserServerLibraryPolicy, VirtualLibraryAccessScope, VirtualLibraryResolution,
+    MIXED_COLLECTION_TYPE,
 };
 
 pub(crate) fn automatic_library_key(kind: &str, name: &str) -> String {
@@ -65,6 +66,7 @@ pub(crate) struct VirtualLibraryService {
     index: EpochCache<(), Arc<LibraryIndex>>,
 }
 
+mod access;
 mod discovery;
 mod membership;
 mod resolution;

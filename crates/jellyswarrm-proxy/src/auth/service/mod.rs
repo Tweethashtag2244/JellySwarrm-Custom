@@ -131,7 +131,7 @@ mod server_mappings;
 pub(crate) use server_mappings::MappingCredentialError;
 mod authorization_sessions;
 mod users;
-pub(crate) use users::{AdminUpdateUserError, LoginScreenError, MergeUsersReport};
+pub(crate) use users::{AdminUpdateUserError, LoginScreenError};
 
 impl UserAuthorizationService {
     /// Jellyfin replaces an earlier token when a user authenticates again with

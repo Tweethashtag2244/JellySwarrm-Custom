@@ -48,9 +48,7 @@
                 <td><strong>{{ user.username }}</strong></td>
                 <td>{{ user.server_name }}</td>
                 <td>
-                    {% if user.is_administrator %}<span class="badge warning">Admin</span>{% endif %}
-                    {% if user.is_disabled %}<span class="badge danger">Disabled</span>{% endif %}
-                    {% if !user.is_administrator && !user.is_disabled %}<span class="badge secondary">User</span>{% endif %}
+                    {% if user.is_administrator %}<span class="badge warning">Admin</span>{% else %}<span class="badge secondary">User</span>{% endif %}
                 </td>
                 <td>
                     {% if user.linked_local_users.is_empty() %}

@@ -17,7 +17,6 @@ pub(crate) struct DiscoveredBackendUser {
     pub(crate) remote_user_id: String,
     pub(crate) username: String,
     pub(crate) is_administrator: bool,
-    pub(crate) is_disabled: bool,
     pub(crate) linked_local_users: Vec<String>,
 }
 
@@ -106,8 +105,7 @@ impl UserAdministration {
                     let count = remote_users.len();
                     for remote in remote_users {
                         let key = (server.id, remote.name.trim().to_ascii_lowercase());
-                        let linked_local_users =
-                            local_links.get(&key).cloned().unwrap_or_default();
+                        let linked_local_users = local_links.get(&key).cloned().unwrap_or_default();
                         let policy = remote.policy.as_ref();
                         report.users.push(DiscoveredBackendUser {
                             server_id: server.id.as_i64(),
@@ -115,7 +113,6 @@ impl UserAdministration {
                             remote_user_id: remote.id,
                             username: remote.name,
                             is_administrator: policy.is_some_and(|p| p.is_administrator),
-                            is_disabled: policy.is_some_and(|p| p.is_disabled),
                             linked_local_users,
                         });
                     }
@@ -161,7 +158,9 @@ impl UserAdministration {
             for mapping in mappings {
                 let mapped_name = match &mapping.auth {
                     MappingAuth::Password { username, .. }
-                    | MappingAuth::QuickConnect { username, .. } => username.trim().to_ascii_lowercase(),
+                    | MappingAuth::QuickConnect { username, .. } => {
+                        username.trim().to_ascii_lowercase()
+                    }
                 };
                 if mapped_name.is_empty() {
                     continue;
@@ -229,15 +228,30 @@ mod tests {
         let admin_key = HashedPassword::from(&Password::from("proxy-admin"));
 
         let s1_id = servers
-            .add_server("CasaVault", &upstream_a.uri(), 100, MediaStreamingMode::Proxy)
+            .add_server(
+                "CasaVault",
+                &upstream_a.uri(),
+                100,
+                MediaStreamingMode::Proxy,
+            )
             .await
             .unwrap();
         let s2_id = servers
-            .add_server("Apollo", &upstream_b.uri(), 50, MediaStreamingMode::Redirect)
+            .add_server(
+                "Apollo",
+                &upstream_b.uri(),
+                50,
+                MediaStreamingMode::Redirect,
+            )
             .await
             .unwrap();
         let _s3_id = servers
-            .add_server("NoAdmin", "http://127.0.0.1:9999", 10, MediaStreamingMode::Redirect)
+            .add_server(
+                "NoAdmin",
+                "http://127.0.0.1:9999",
+                10,
+                MediaStreamingMode::Redirect,
+            )
             .await
             .unwrap();
 

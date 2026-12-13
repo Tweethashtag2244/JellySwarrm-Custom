@@ -18,7 +18,9 @@ pub(crate) enum AdminUpdateUserError {
     EmptyUsername,
     #[error("A user with that username already exists")]
     UsernameTaken,
-    #[error("Cannot change password while legacy-encrypted server mappings exist; reconnect them first")]
+    #[error(
+        "Cannot change password while legacy-encrypted server mappings exist; reconnect them first"
+    )]
     LegacyMappingsRequireReconnect,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
@@ -694,6 +696,26 @@ impl UserAuthorizationService {
                 .bind(mapping_id)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO user_server_library_policies (user_id, server_id, allow_all_libraries, updated_at) \
+                 SELECT ?, server_id, allow_all_libraries, updated_at FROM user_server_library_policies \
+                 WHERE user_id = ? AND server_id = ?",
+            )
+            .bind(&target_id)
+            .bind(&source_id)
+            .bind(server_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO user_server_allowed_libraries (user_id, server_id, original_library_id) \
+                 SELECT ?, server_id, original_library_id FROM user_server_allowed_libraries \
+                 WHERE user_id = ? AND server_id = ?",
+            )
+            .bind(&target_id)
+            .bind(&source_id)
+            .bind(server_id)
+            .execute(&mut *tx)
+            .await?;
             moved_mappings += 1;
         }
 

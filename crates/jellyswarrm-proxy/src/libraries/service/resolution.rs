@@ -42,8 +42,8 @@ impl VirtualLibraryService {
         // Both kinds use the latest complete viewer inventory, including an
         // empty one. Until that exists only configured groups use global
         // type sightings. Automatic membership is already viewer-specific.
-        let records: Vec<(i64, String, Option<i64>, Option<String>, Option<String>)> =
-            sqlx::query_as(
+        type ResolutionRow = (i64, String, Option<i64>, Option<String>, Option<String>);
+        let records: Vec<ResolutionRow> = sqlx::query_as(
                 "SELECT m.server_id, m.original_library_id, i.generation, v.collection_type, d.collection_type
                  FROM library_group_members m
                  LEFT JOIN library_viewer_inventories i ON i.user_id = ?3 AND i.server_id = m.server_id
@@ -66,22 +66,46 @@ impl VirtualLibraryService {
             .fetch_all(&self.pool)
             .await?;
         let mut members = Vec::with_capacity(records.len());
+        let viewer_policies = if let Some(user_id) = viewer {
+            self.list_user_library_policies(user_id).await?
+        } else {
+            HashMap::new()
+        };
         for (server_id, original, generation, viewer_type, discovered_type) in records {
             let compatible = if automatic {
                 true
             } else if generation.is_some_and(|gen| gen > 0) {
                 viewer_type.as_deref().is_some_and(|ty| {
-                    collection_types_compatible(Some(collection), &normalize_discovered_collection_type(Some(ty)))
-                })
+                    collection_types_compatible(
+                        Some(collection),
+                        &normalize_discovered_collection_type(Some(ty)),
+                    )
+                }) || (collection.eq_ignore_ascii_case(MIXED_COLLECTION_TYPE)
+                    && discovered_type.as_deref().is_some_and(|ty| {
+                        let norm = normalize_discovered_collection_type(Some(ty));
+                        norm == MIXED_COLLECTION_TYPE
+                    }))
             } else {
                 discovered_type.as_deref().is_none_or(|ty| {
-                    collection_types_compatible(Some(collection), &normalize_discovered_collection_type(Some(ty)))
+                    collection_types_compatible(
+                        Some(collection),
+                        &normalize_discovered_collection_type(Some(ty)),
+                    )
                 })
             };
             if !compatible {
                 continue;
             }
             let server_id = ServerId::new(server_id);
+            if let Some(policy) = viewer_policies.get(&server_id) {
+                if !policy.allow_all_libraries
+                    && !policy
+                        .allowed_library_ids
+                        .contains(&normalize_library_id(&original))
+                {
+                    continue;
+                }
+            }
             if !VirtualLibraryAccessScope::permits(server_id, access_scope, None)
                 || (automatic
                     && index

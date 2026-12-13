@@ -91,6 +91,15 @@ pub(super) async fn build(
     } else {
         None
     };
+    let viewer_policies = if let Some(scope) = request.context.access_scope() {
+        state
+            .virtual_library_service
+            .list_user_library_policies(scope.user_id())
+            .await
+            .map_err(ApplicationError::Storage)?
+    } else {
+        HashMap::new()
+    };
     let FetchedCatalog {
         server_items,
         response_shape,
@@ -117,28 +126,58 @@ pub(super) async fn build(
             server,
         } = fetched.server_items;
         // Assign before translation replaces upstream IDs. Translation preserves order.
+        let policy_for_server = viewer_policies.get(&server.id);
         let keys: Vec<_> = response
             .items()
             .iter()
             .map(|item| {
+                let meta = library_metadata(item);
+                let is_mixed_folder = meta.is_none()
+                    && item.collection_type.is_none()
+                    && super::library_resolution::is_library_folder(item)
+                    && !item.id.trim().is_empty();
+                if let Some(policy) = policy_for_server {
+                    if !policy.allow_all_libraries
+                        && (meta.is_some() || is_mixed_folder)
+                        && !policy
+                            .allowed_library_ids
+                            .contains(&normalize_library_id(&item.id))
+                    {
+                        return (false, None);
+                    }
+                }
                 if !grouped {
-                    return None;
+                    return (true, None);
                 }
-                let (kind, name) = library_metadata(item)?;
-                if let Some(position) = index.compatible_position(server.id, &item.id, kind) {
-                    return Some(FolderGroup::Configured(position));
+                if let Some((kind, name)) = meta {
+                    if let Some(position) = index.compatible_position(server.id, &item.id, kind) {
+                        return (true, Some(FolderGroup::Configured(position)));
+                    }
+                    let key = if automatic {
+                        automatic_library_key(kind, name)
+                    } else {
+                        format!("{}:{}", server.id, normalize_library_id(&item.id))
+                    };
+                    return (true, Some(FolderGroup::Unassigned(key)));
                 }
-                let key = if automatic {
-                    automatic_library_key(kind, name)
-                } else {
-                    format!("{}:{}", server.id, normalize_library_id(&item.id))
-                };
-                Some(FolderGroup::Unassigned(key))
+                if is_mixed_folder {
+                    if let Some(position) = index.compatible_position(
+                        server.id,
+                        &item.id,
+                        crate::libraries::service::MIXED_COLLECTION_TYPE,
+                    ) {
+                        return (true, Some(FolderGroup::Configured(position)));
+                    }
+                }
+                (true, None)
             })
             .collect();
         process_items_response_json(&mut response, state, &server, token).await?;
         let mut other = Vec::new();
-        for (key, item) in keys.into_iter().zip(response.into_items()) {
+        for ((allowed, key), item) in keys.into_iter().zip(response.into_items()) {
+            if !allowed {
+                continue;
+            }
             if let Some(key) = key {
                 groups.entry(key).or_default().push(ServerMediaItem {
                     item,
@@ -161,11 +200,9 @@ pub(super) async fn build(
                     library.name.clone(),
                     library.virtual_id.clone(),
                 )?;
-                if library
-                    .collection_type
-                    .as_deref()
-                    .is_some_and(|ty| ty.eq_ignore_ascii_case(crate::libraries::service::MIXED_COLLECTION_TYPE))
-                {
+                if library.collection_type.as_deref().is_some_and(|ty| {
+                    ty.eq_ignore_ascii_case(crate::libraries::service::MIXED_COLLECTION_TYPE)
+                }) {
                     merged.collection_type = None;
                 }
                 library_items.push(merged);

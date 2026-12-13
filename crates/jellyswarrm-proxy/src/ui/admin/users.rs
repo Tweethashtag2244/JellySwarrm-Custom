@@ -18,6 +18,7 @@ use crate::{
     domain::ids::ServerId,
     domain::security::Password,
     http::state::ManagementState,
+    libraries::service::{normalize_discovered_collection_type, normalize_library_id},
     servers::storage::Server,
 };
 
@@ -39,10 +40,27 @@ pub(crate) struct MergeTargetOption {
     pub(crate) username: String,
 }
 
+pub(crate) struct LibraryAccessOptionView {
+    pub(crate) library_id: String,
+    pub(crate) name: String,
+    pub(crate) collection_type: String,
+    pub(crate) allowed: bool,
+}
+
+pub(crate) struct ServerMappingView {
+    pub(crate) mapping: ServerMapping,
+    pub(crate) server: Server,
+    pub(crate) session_count: i64,
+    pub(crate) allow_all_libraries: bool,
+    pub(crate) allowed_count: usize,
+    pub(crate) total_libraries: usize,
+    pub(crate) libraries: Vec<LibraryAccessOptionView>,
+}
+
 pub(crate) struct UserWithMappings {
     pub(crate) user: LocalUser,
-    pub(crate) mappings: Vec<(ServerMapping, Server, i64)>, // per mapping session count
-    pub(crate) available_servers: Vec<Server>,              // servers not yet mapped
+    pub(crate) mappings: Vec<ServerMappingView>,
+    pub(crate) available_servers: Vec<Server>, // servers not yet mapped
     pub(crate) other_users: Vec<MergeTargetOption>,
     pub(crate) total_sessions: i64,
     pub(crate) show_on_login_screen: Option<bool>,
@@ -104,11 +122,22 @@ pub(crate) async fn create_user_with_mappings(
         }
     }
 
+    let policies = state
+        .virtual_library_service
+        .list_user_library_policies(&user.id)
+        .await
+        .unwrap_or_default();
+    let discovered_libraries = state
+        .virtual_library_service
+        .list_discovered_libraries()
+        .await
+        .unwrap_or_default();
+
     let mappings_fetch = state
         .user_authorization
         .list_server_mappings(&user.id)
         .await;
-    let mut mappings_vec: Vec<(ServerMapping, Server, i64)> = Vec::new();
+    let mut mappings_vec: Vec<ServerMappingView> = Vec::new();
     let mut mapped_server_ids: Vec<ServerId> = Vec::new();
     match mappings_fetch {
         Ok(mappings) => {
@@ -118,7 +147,35 @@ pub(crate) async fn create_user_with_mappings(
                         .get(server.url.as_str())
                         .cloned()
                         .unwrap_or(0);
-                    mappings_vec.push((mapping, server.clone(), count));
+                    let policy = policies.get(&server.id).cloned().unwrap_or_default();
+                    let server_libs: Vec<LibraryAccessOptionView> = discovered_libraries
+                        .iter()
+                        .filter(|lib| lib.server_id == server.id)
+                        .map(|lib| {
+                            let norm_id = normalize_library_id(&lib.original_library_id);
+                            let allowed = policy.allow_all_libraries
+                                || policy.allowed_library_ids.contains(&norm_id);
+                            LibraryAccessOptionView {
+                                library_id: norm_id,
+                                name: lib.name.clone(),
+                                collection_type: normalize_discovered_collection_type(Some(
+                                    &lib.collection_type,
+                                )),
+                                allowed,
+                            }
+                        })
+                        .collect();
+                    let total_libraries = server_libs.len();
+                    let allowed_count = server_libs.iter().filter(|l| l.allowed).count();
+                    mappings_vec.push(ServerMappingView {
+                        mapping,
+                        server: server.clone(),
+                        session_count: count,
+                        allow_all_libraries: policy.allow_all_libraries,
+                        allowed_count,
+                        total_libraries,
+                        libraries: server_libs,
+                    });
                     mapped_server_ids.push(server.id);
                 }
             }
@@ -132,7 +189,7 @@ pub(crate) async fn create_user_with_mappings(
         .filter(|srv| !mapped_server_ids.contains(&srv.id))
         .cloned()
         .collect();
-    let user_total_sessions: i64 = mappings_vec.iter().map(|(_, _, c)| *c).sum();
+    let user_total_sessions: i64 = mappings_vec.iter().map(|mv| mv.session_count).sum();
     let show_on_login_screen = state
         .user_authorization
         .is_shown_on_login_screen(&user.id)
@@ -159,7 +216,11 @@ pub(crate) async fn create_user_with_mappings(
 
 /// Main users page
 pub(crate) async fn users_page(State(state): State<ManagementState>) -> impl IntoResponse {
-    let raw_servers = state.server_storage.list_servers().await.unwrap_or_default();
+    let raw_servers = state
+        .server_storage
+        .list_servers()
+        .await
+        .unwrap_or_default();
     let mut servers = Vec::with_capacity(raw_servers.len());
     for server in raw_servers {
         let has_admin = state
@@ -206,7 +267,11 @@ pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> imp
     };
 
     // Build UserWithMappings and render single item template
-    let all_users = state.user_authorization.list_users().await.unwrap_or_default();
+    let all_users = state
+        .user_authorization
+        .list_users()
+        .await
+        .unwrap_or_default();
     let uwm = create_user_with_mappings(state, user, &servers, &all_users).await;
     let template = UserItemTemplate {
         uwm,
@@ -322,7 +387,11 @@ pub(crate) async fn merge_create_user(
         }
     };
 
-    let servers = state.server_storage.list_servers().await.unwrap_or_default();
+    let servers = state
+        .server_storage
+        .list_servers()
+        .await
+        .unwrap_or_default();
     let mut report = Vec::new();
     for server in servers {
         let sid = server.id.as_i64();
@@ -440,12 +509,14 @@ pub(crate) async fn merge_from_user(
                 ),
             )
         }
-        Ok(None) => user_item_with_popup(
-            &state,
-            &target_user_id,
-            "Select a different valid user to merge.".to_string(),
-        )
-        .await,
+        Ok(None) => {
+            user_item_with_popup(
+                &state,
+                &target_user_id,
+                "Select a different valid user to merge.".to_string(),
+            )
+            .await
+        }
         Err(e) => {
             error!("Failed to merge users: {}", e);
             user_item_with_popup(
@@ -464,7 +535,9 @@ pub(crate) async fn get_user_list(State(state): State<ManagementState>) -> impl 
 }
 
 /// Discover users across all configured backend servers with admin credentials.
-pub(crate) async fn get_discovered_users(State(state): State<ManagementState>) -> impl IntoResponse {
+pub(crate) async fn get_discovered_users(
+    State(state): State<ManagementState>,
+) -> impl IntoResponse {
     let report = state.user_administration.discover_backend_users().await;
     let template = DiscoveredUsersTemplate {
         discovered_users: report.users,
@@ -722,6 +795,53 @@ pub(crate) async fn add_mapping(
                 Html("<div class=\"alert alert-error\">Failed to add mapping</div>"),
             )
                 .into_response()
+        }
+    }
+}
+
+/// Update per-server library access allowlist for a user.
+pub(crate) async fn update_user_server_libraries(
+    State(state): State<ManagementState>,
+    Path((user_id, server_id)): Path<(String, ServerId)>,
+    body: String,
+) -> Response {
+    let mut allow_all = false;
+    let mut allowed_ids = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+        if k == "allow_all_libraries" && (v == "true" || v == "1" || v == "on") {
+            allow_all = true;
+        } else if k == "library_id" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                allowed_ids.push(trimmed.to_string());
+            }
+        }
+    }
+
+    match state
+        .virtual_library_service
+        .set_user_server_library_policy(&user_id, server_id, allow_all, &allowed_ids)
+        .await
+    {
+        Ok(()) => {
+            let msg = if allow_all {
+                "Updated library access: all libraries allowed on this server.".to_string()
+            } else {
+                format!(
+                    "Updated library access: {} library(ies) allowed on this server.",
+                    allowed_ids.len()
+                )
+            };
+            user_item_with_popup(&state, &user_id, msg).await
+        }
+        Err(e) => {
+            error!("Failed to update user library policy: {}", e);
+            user_item_with_popup(
+                &state,
+                &user_id,
+                "Failed to save library access policy.".to_string(),
+            )
+            .await
         }
     }
 }
