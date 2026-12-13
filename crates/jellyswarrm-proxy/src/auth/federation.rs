@@ -139,7 +139,62 @@ impl FederatedUserService {
         let mapping_key = HashedPassword::from(password);
         let mut results = Vec::with_capacity(servers.len());
         for server in servers {
-            let (client, remote_id) = match self.lookup_user(&server, &admin_key, username).await {
+            results.push(
+                self.sync_user_to_server_with_keys(
+                    &server,
+                    username,
+                    password,
+                    user_id,
+                    true,
+                    &admin_key,
+                    &mapping_key,
+                )
+                .await,
+            );
+        }
+        results
+    }
+
+    /// Syncs or links a mapped account on a specific server, supporting per-server
+    /// usernames (e.g. merging `dave` on Server 1 and `Dav` on Server 2 under one local user).
+    pub(crate) async fn sync_user_to_server(
+        &self,
+        server: &Server,
+        mapped_username: &str,
+        password: &Password,
+        user_id: &str,
+        create_if_missing: bool,
+    ) -> ServerSyncResult {
+        let admin_key = self.credentials.password().into();
+        let mapping_key = HashedPassword::from(password);
+        self.sync_user_to_server_with_keys(
+            server,
+            mapped_username,
+            password,
+            user_id,
+            create_if_missing,
+            &admin_key,
+            &mapping_key,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_user_to_server_with_keys(
+        &self,
+        server: &Server,
+        mapped_username: &str,
+        password: &Password,
+        user_id: &str,
+        create_if_missing: bool,
+        admin_key: &HashedPassword,
+        mapping_key: &HashedPassword,
+    ) -> ServerSyncResult {
+        let status = if create_if_missing {
+            let (client, remote_id) = match self
+                .lookup_user(server, admin_key, mapped_username)
+                .await
+            {
                 Ok(found) => found,
                 Err(result) => {
                     if matches!(result.status, SyncStatus::Skipped) {
@@ -148,19 +203,17 @@ impl FederatedUserService {
                             server.name
                         );
                     }
-                    results.push(result);
-                    continue;
+                    return result;
                 }
             };
-            let status = if let Some(id) = remote_id {
-                // User login must never replace the admin client's token.
+            if let Some(id) = remote_id {
                 let Ok(user_client) =
                     JellyfinClient::new(server.url.as_str(), crate::config::CLIENT_INFO.clone())
                 else {
-                    continue;
+                    return ServerSyncResult::failed(server, "Failed to build Jellyfin client");
                 };
                 let status = if user_client
-                    .authenticate_by_name(username, password.as_str())
+                    .authenticate_by_name(mapped_username, password.as_str())
                     .await
                     .is_ok()
                 {
@@ -169,61 +222,74 @@ impl FederatedUserService {
                     SyncStatus::ExistsWithDifferentPassword
                 };
                 info!(
-                    "Synced user {username} to server {} (Remote ID: {id}, Status: {status:?})",
+                    "Synced user {mapped_username} to server {} (Remote ID: {id}, Status: {status:?})",
                     server.name
                 );
                 if matches!(status, SyncStatus::ExistsWithDifferentPassword) {
-                    results.push(ServerSyncResult::new(
-                        &server,
+                    return ServerSyncResult::new(
+                        server,
                         status,
                         Some("User exists with different password".into()),
-                    ));
-                    continue;
+                    );
                 }
                 status
             } else {
-                let password = password.as_str();
+                let raw_password = password.as_str();
                 match client
-                    .create_user(username, (!password.is_empty()).then_some(password))
+                    .create_user(
+                        mapped_username,
+                        (!raw_password.is_empty()).then_some(raw_password),
+                    )
                     .await
                 {
                     Ok(user) => {
                         info!(
-                            "Synced user {username} to server {} (Remote ID: {}, Status: Created)",
+                            "Synced user {mapped_username} to server {} (Remote ID: {}, Status: Created)",
                             server.name, user.id
                         );
                         SyncStatus::Created
                     }
                     Err(e) => {
                         warn!(
-                            "Failed to sync user {username} to server {}: {e}",
+                            "Failed to sync user {mapped_username} to server {}: {e}",
                             server.name
                         );
-                        results.push(ServerSyncResult::failed(
-                            &server,
-                            format!("Sync failed: {e}"),
-                        ));
-                        continue;
+                        return ServerSyncResult::failed(server, format!("Sync failed: {e}"));
                     }
                 }
+            }
+        } else {
+            let Ok(user_client) =
+                JellyfinClient::new(server.url.as_str(), crate::config::CLIENT_INFO.clone())
+            else {
+                return ServerSyncResult::failed(server, "Failed to build Jellyfin client");
             };
-            let result = match self
-                .user_authorization
-                .add_server_mapping(user_id, &server, username, password, Some(&mapping_key))
+            if let Err(e) = user_client
+                .authenticate_by_name(mapped_username, password.as_str())
                 .await
             {
-                Ok(_) => ServerSyncResult::new(&server, status, None),
-                Err(e) => {
-                    error!(
-                        "Failed to create local mapping for synced user on server {}: {e}",
-                        server.name
-                    );
-                    ServerSyncResult::failed(&server, format!("Failed to save local mapping: {e}"))
-                }
-            };
-            results.push(result);
+                return ServerSyncResult::failed(
+                    server,
+                    format!("Credential validation failed for '{mapped_username}': {e}"),
+                );
+            }
+            SyncStatus::AlreadyExists
+        };
+
+        match self
+            .user_authorization
+            .add_server_mapping(user_id, server, mapped_username, password, Some(mapping_key))
+            .await
+        {
+            Ok(_) => ServerSyncResult::new(server, status, None),
+            Err(e) => {
+                error!(
+                    "Failed to create local mapping for synced user on server {}: {e}",
+                    server.name
+                );
+                ServerSyncResult::failed(server, format!("Failed to save local mapping: {e}"))
+            }
         }
-        results
     }
 
     pub(crate) async fn delete_user_from_all_servers(

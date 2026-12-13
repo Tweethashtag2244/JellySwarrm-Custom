@@ -1622,6 +1622,122 @@ async fn test_add_server_mapping_username_change_deletes_sessions() {
 }
 
 #[tokio::test]
+async fn admin_update_user_account_renames_and_resets_password_preserving_session_v1_mappings() {
+    let (pool, _) = setup_service().await;
+    let protected = UserAuthorizationService::with_mapping_key(
+        pool.clone(),
+        MappingEncryptionKey::from_session_key(&[9; 64]).unwrap(),
+        HashedPassword::from_password("admin"),
+    );
+    let sid = insert_test_server(&pool, "CasaVault", "http://127.0.0.1:8096").await;
+    let server = Server::from_row(
+        sqlx::query("SELECT * FROM servers WHERE id = ?")
+            .bind(sid.as_i64())
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let dave = protected
+        .create_user("dave", &"old-local-pw".into())
+        .await
+        .unwrap();
+    let _other = protected
+        .create_user("alice", &"other-pw".into())
+        .await
+        .unwrap();
+    protected
+        .add_server_mapping(&dave.id, &server, "dave_backend", &"backend-pw".into(), None)
+        .await
+        .unwrap();
+
+    // Reject duplicate username (case-insensitive)
+    let err = protected
+        .admin_update_user_account(&dave.id, Some("Alice"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AdminUpdateUserError::UsernameTaken));
+
+    // Rename + change local password
+    let changed = protected
+        .admin_update_user_account(&dave.id, Some("David"), Some(&"new-local-pw".into()))
+        .await
+        .unwrap();
+    assert!(changed);
+
+    assert!(protected
+        .get_user_by_credentials("David", &"new-local-pw".into())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(protected
+        .get_user_by_credentials("David", &"old-local-pw".into())
+        .await
+        .unwrap()
+        .is_none());
+
+    let mappings = protected.list_server_mappings(&dave.id).await.unwrap();
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0].auth.username(), "dave_backend");
+    assert_eq!(
+        protected
+            .get_server_mapping_password(&mappings[0], &"admin".into())
+            .unwrap()
+            .as_str(),
+        "backend-pw"
+    );
+}
+
+#[tokio::test]
+async fn merge_local_users_combines_distinct_usernames_across_three_servers() {
+    let (pool, _) = setup_service().await;
+    let service = UserAuthorizationService::with_mapping_key(
+        pool.clone(),
+        MappingEncryptionKey::from_session_key(&[3; 64]).unwrap(),
+        HashedPassword::from_password("admin"),
+    );
+    let s1 = insert_test_server(&pool, "S1", "http://s1.local:8096").await;
+    let s2 = insert_test_server(&pool, "S2", "http://s2.local:8096").await;
+    let s3 = insert_test_server(&pool, "S3", "http://s3.local:8096").await;
+
+    let target = service.create_user("David", &"pw1".into()).await.unwrap();
+    let source = service.create_user("Dav", &"pw2".into()).await.unwrap();
+
+    service
+        .add_server_mapping(&target.id, "http://s1.local:8096", "dave", &"p1".into(), None)
+        .await
+        .unwrap();
+    service
+        .add_server_mapping(&source.id, "http://s1.local:8096", "dup", &"px".into(), None)
+        .await
+        .unwrap();
+    service
+        .add_server_mapping(&source.id, "http://s2.local:8096", "Dav", &"p2".into(), None)
+        .await
+        .unwrap();
+    service
+        .add_server_mapping(&source.id, "http://s3.local:8096", "david3", &"p3".into(), None)
+        .await
+        .unwrap();
+
+    let report = service
+        .merge_local_users(&target.id, &source.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.moved_mappings, 2);
+    assert_eq!(report.skipped_conflicts, 1);
+
+    assert!(service.get_user_by_id(&source.id).await.unwrap().is_none());
+    let mappings = service.list_server_mappings(&target.id).await.unwrap();
+    assert_eq!(mappings.len(), 3);
+    assert!(mappings.iter().any(|m| m.server_id == s1 && m.auth.username() == "dave"));
+    assert!(mappings.iter().any(|m| m.server_id == s2 && m.auth.username() == "Dav"));
+    assert!(mappings.iter().any(|m| m.server_id == s3 && m.auth.username() == "david3"));
+}
+
+#[tokio::test]
 async fn test_add_server_mapping_password_change_deletes_sessions() {
     let (pool, service) = setup_service().await;
     insert_test_server(&pool, "Server 1", "http://localhost:8096").await;
@@ -1680,4 +1796,120 @@ async fn test_add_server_mapping_password_change_deletes_sessions() {
         .unwrap()
         .1;
     assert_eq!(sessions_after.len(), 0);
+}
+
+#[tokio::test]
+async fn admin_update_user_account_renames_and_resets_password_preserving_session_v1_mappings() {
+    let (pool, _) = setup_service().await;
+    let protected = UserAuthorizationService::with_mapping_key(
+        pool.clone(),
+        MappingEncryptionKey::from_session_key(&[9; 64]).unwrap(),
+        HashedPassword::from_password("admin"),
+    );
+    let sid = insert_test_server(&pool, "CasaVault", "http://127.0.0.1:8096").await;
+    let server = Server::from_row(
+        sqlx::query("SELECT * FROM servers WHERE id = ?")
+            .bind(sid.as_i64())
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let dave = protected
+        .create_user("dave", &"old-local-pw".into())
+        .await
+        .unwrap();
+    let _other = protected
+        .create_user("alice", &"other-pw".into())
+        .await
+        .unwrap();
+    protected
+        .add_server_mapping(&dave.id, &server, "dave_backend", &"backend-pw".into(), None)
+        .await
+        .unwrap();
+
+    // Reject duplicate username (case-insensitive)
+    let err = protected
+        .admin_update_user_account(&dave.id, Some("Alice"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AdminUpdateUserError::UsernameTaken));
+
+    // Rename + change local password
+    let changed = protected
+        .admin_update_user_account(&dave.id, Some("David"), Some(&"new-local-pw".into()))
+        .await
+        .unwrap();
+    assert!(changed);
+
+    assert!(protected
+        .get_user_by_credentials("David", &"new-local-pw".into())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(protected
+        .get_user_by_credentials("David", &"old-local-pw".into())
+        .await
+        .unwrap()
+        .is_none());
+
+    let mappings = protected.list_server_mappings(&dave.id).await.unwrap();
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0].auth.username(), "dave_backend");
+    assert_eq!(
+        protected
+            .get_server_mapping_password(&mappings[0], &"admin".into())
+            .unwrap()
+            .as_str(),
+        "backend-pw"
+    );
+}
+
+#[tokio::test]
+async fn merge_local_users_combines_distinct_usernames_across_three_servers() {
+    let (pool, _) = setup_service().await;
+    let service = UserAuthorizationService::with_mapping_key(
+        pool.clone(),
+        MappingEncryptionKey::from_session_key(&[3; 64]).unwrap(),
+        HashedPassword::from_password("admin"),
+    );
+    let s1 = insert_test_server(&pool, "S1", "http://s1.local:8096").await;
+    let s2 = insert_test_server(&pool, "S2", "http://s2.local:8096").await;
+    let s3 = insert_test_server(&pool, "S3", "http://s3.local:8096").await;
+
+    let target = service.create_user("David", &"pw1".into()).await.unwrap();
+    let source = service.create_user("Dav", &"pw2".into()).await.unwrap();
+
+    service
+        .add_server_mapping(&target.id, "http://s1.local:8096", "dave", &"p1".into(), None)
+        .await
+        .unwrap();
+    service
+        .add_server_mapping(&source.id, "http://s1.local:8096", "dup", &"px".into(), None)
+        .await
+        .unwrap();
+    service
+        .add_server_mapping(&source.id, "http://s2.local:8096", "Dav", &"p2".into(), None)
+        .await
+        .unwrap();
+    service
+        .add_server_mapping(&source.id, "http://s3.local:8096", "david3", &"p3".into(), None)
+        .await
+        .unwrap();
+
+    let report = service
+        .merge_local_users(&target.id, &source.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.moved_mappings, 2);
+    assert_eq!(report.skipped_conflicts, 1);
+
+    assert!(service.get_user_by_id(&source.id).await.unwrap().is_none());
+    let mappings = service.list_server_mappings(&target.id).await.unwrap();
+    assert_eq!(mappings.len(), 3);
+    assert!(mappings.iter().any(|m| m.server_id == s1 && m.auth.username() == "dave"));
+    assert!(mappings.iter().any(|m| m.server_id == s2 && m.auth.username() == "Dav"));
+    assert!(mappings.iter().any(|m| m.server_id == s3 && m.auth.username() == "david3"));
 }

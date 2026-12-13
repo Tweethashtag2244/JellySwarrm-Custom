@@ -10,6 +10,26 @@ pub(crate) enum LoginScreenError {
     Database(#[from] sqlx::Error),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AdminUpdateUserError {
+    #[error("User not found")]
+    NotFound,
+    #[error("Username cannot be empty")]
+    EmptyUsername,
+    #[error("A user with that username already exists")]
+    UsernameTaken,
+    #[error("Cannot change password while legacy-encrypted server mappings exist; reconnect them first")]
+    LegacyMappingsRequireReconnect,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MergeUsersReport {
+    pub(crate) moved_mappings: usize,
+    pub(crate) skipped_conflicts: usize,
+}
+
 impl UserAuthorizationService {
     pub(super) fn normalized_username_key(username: &str) -> String {
         username.trim().to_string()
@@ -545,5 +565,148 @@ impl UserAuthorizationService {
         } else {
             Ok(false)
         }
+    }
+
+    /// Update a local user's username and/or local Jellyswarrm password from the admin UI.
+    /// Existing `SessionV1` server mappings remain intact without touching backend servers.
+    pub(crate) async fn admin_update_user_account(
+        &self,
+        user_id: &str,
+        new_username: Option<&str>,
+        new_password: Option<&Password>,
+    ) -> Result<bool, AdminUpdateUserError> {
+        let _changed = super::AuthChange;
+        let Some(existing) = self.get_user_by_id(user_id).await? else {
+            return Err(AdminUpdateUserError::NotFound);
+        };
+
+        let updated_username = match new_username {
+            Some(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err(AdminUpdateUserError::EmptyUsername);
+                }
+                let conflict: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM users \
+                     WHERE lower(trim(original_username)) = lower(trim(?)) AND id != ?",
+                )
+                .bind(trimmed)
+                .bind(&existing.id)
+                .fetch_optional(&self.pool)
+                .await?;
+                if conflict.is_some() {
+                    return Err(AdminUpdateUserError::UsernameTaken);
+                }
+                trimmed.to_string()
+            }
+            None => existing.original_username.clone(),
+        };
+
+        let mut password_changed = false;
+        let updated_credential = if let Some(password) = new_password {
+            let legacy_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM server_mappings \
+                 WHERE user_id = ? AND credential_format != 'session_v1'",
+            )
+            .bind(&existing.id)
+            .fetch_one(&self.pool)
+            .await?;
+            if legacy_count > 0 || self.mapping_key.is_none() {
+                return Err(AdminUpdateUserError::LegacyMappingsRequireReconnect);
+            }
+            password_changed = true;
+            LocalCredential::from_password(password).await?
+        } else {
+            existing.local_credential.clone()
+        };
+
+        let now = chrono::Utc::now();
+        let res = sqlx::query(
+            "UPDATE users \
+             SET original_username = ?, original_password_hash = ?, local_credential_kind = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&updated_username)
+        .bind(updated_credential.stored_hash())
+        .bind(updated_credential.kind())
+        .bind(now)
+        .bind(&existing.id)
+        .execute(&self.pool)
+        .await?;
+
+        if res.rows_affected() == 0 {
+            return Err(AdminUpdateUserError::NotFound);
+        }
+        self.session_changes.send_replace(());
+        Ok(password_changed)
+    }
+
+    /// Merge `source_user_id`'s non-conflicting server mappings into `target_user_id`
+    /// and delete `source_user_id`.
+    pub(crate) async fn merge_local_users(
+        &self,
+        target_user_id: &str,
+        source_user_id: &str,
+    ) -> Result<Option<MergeUsersReport>, sqlx::Error> {
+        let _changed = super::AuthChange;
+        let target_id = UserId::new(target_user_id);
+        let source_id = UserId::new(source_user_id);
+        if target_id == source_id {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin().await?;
+        let target_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
+                .bind(&target_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let source_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = ?)")
+                .bind(&source_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !target_exists || !source_exists {
+            return Ok(None);
+        }
+
+        let source_mappings: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT id, server_id FROM server_mappings WHERE user_id = ?")
+                .bind(&source_id)
+                .fetch_all(&mut *tx)
+                .await?;
+
+        let mut moved_mappings = 0usize;
+        let mut skipped_conflicts = 0usize;
+        for (mapping_id, server_id) in source_mappings {
+            let already_mapped: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM server_mappings WHERE user_id = ? AND server_id = ?)",
+            )
+            .bind(&target_id)
+            .bind(server_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if already_mapped {
+                skipped_conflicts += 1;
+                continue;
+            }
+            sqlx::query("UPDATE server_mappings SET user_id = ? WHERE id = ?")
+                .bind(&target_id)
+                .bind(mapping_id)
+                .execute(&mut *tx)
+                .await?;
+            moved_mappings += 1;
+        }
+
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(&source_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        self.session_changes.send_replace(());
+        Ok(Some(MergeUsersReport {
+            moved_mappings,
+            skipped_conflicts,
+        }))
     }
 }
