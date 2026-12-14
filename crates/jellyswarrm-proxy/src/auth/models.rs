@@ -101,6 +101,7 @@ pub(crate) struct ServerMapping {
     pub(crate) server_url: String,
     pub(crate) auth: MappingAuth,
     pub(crate) credential_format: CredentialFormat,
+    pub(crate) is_backend_admin: bool,
     #[expect(
         dead_code,
         reason = "Retain timestamp decoding and mapping diagnostics"
@@ -109,7 +110,7 @@ pub(crate) struct ServerMapping {
     pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CredentialFormat {
     Legacy,
     SessionV1,
@@ -164,6 +165,7 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for ServerMapping {
             server_url: row.try_get("server_url")?,
             auth,
             credential_format,
+            is_backend_admin: row.try_get("is_backend_admin")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })

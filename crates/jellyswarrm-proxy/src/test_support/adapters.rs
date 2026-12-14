@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     application::admin::{
         libraries::LibraryAdministration,
+        protection::AdminProtectionService,
         servers::{ServerAdministration, ServerCredentials},
     },
     auth::{
@@ -36,10 +37,9 @@ impl AdapterFixture {
         let config = media.config.read().await;
         let paths = AdapterPaths::new(&config.startup_config());
         let credentials = config.admin_credentials();
-        let server_admin_key = crate::domain::security::MappingEncryptionKey::for_server_admins(
-            &config.session_key,
-        )
-        .expect("validated session key");
+        let server_admin_key =
+            crate::domain::security::MappingEncryptionKey::for_server_admins(&config.session_key)
+                .expect("validated session key");
         drop(config);
         let client = reqwest::Client::new();
         let syncplay = Arc::new(SyncPlayService::with_connections(
@@ -112,6 +112,12 @@ impl AdapterFixture {
             user_administration: crate::application::admin::users::UserAdministration::new(
                 media.server_storage.clone(),
                 media.user_authorization.clone(),
+                server_admin_key.clone(),
+                client.clone(),
+            ),
+            admin_protection: AdminProtectionService::new(
+                media.server_storage.clone(),
+                media.user_authorization.clone(),
                 server_admin_key,
                 client.clone(),
             ),
@@ -133,6 +139,7 @@ impl AdapterFixture {
             settings: self.services.config.clone(),
             configuration: self.management.configuration.clone(),
             paths: self.management.paths.clone(),
+            credentials: self.management.credentials.clone(),
         };
         AppState::new(
             self.services.clone(),

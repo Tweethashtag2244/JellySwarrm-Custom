@@ -235,9 +235,7 @@ mod tests {
     use super::*;
     use crate::libraries::service::DiscoveredLibrary;
     use crate::{
-        config::MediaStreamingMode,
-        domain::security::Password,
-        media::MediaStorageService,
+        config::MediaStreamingMode, domain::security::Password, media::MediaStorageService,
         persistence::MIGRATOR,
     };
     use wiremock::{
@@ -295,11 +293,7 @@ mod tests {
             1
         );
         registry
-            .add_server_admin(
-                id,
-                "admin",
-                &key.encrypt(&"password".into()).unwrap(),
-            )
+            .add_server_admin(id, "admin", &key.encrypt(&"password".into()).unwrap())
             .await
             .unwrap();
         Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))

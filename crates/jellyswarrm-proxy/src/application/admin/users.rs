@@ -3,10 +3,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     auth::{service::MappingAuth, UserAuthorizationService},
-    domain::{
-        ids::ServerId,
-        security::MappingEncryptionKey,
-    },
+    domain::{ids::ServerId, security::MappingEncryptionKey},
     servers::{storage::ServerAdmin, Server, ServerStorageService},
 };
 
@@ -16,7 +13,6 @@ pub(crate) struct DiscoveredBackendUser {
     pub(crate) server_name: String,
     pub(crate) remote_user_id: String,
     pub(crate) username: String,
-    pub(crate) is_administrator: bool,
     pub(crate) linked_local_users: Vec<String>,
 }
 
@@ -33,6 +29,7 @@ pub(crate) struct ServerUserDiscoveryStatus {
 pub(crate) struct BackendUserDiscoveryReport {
     pub(crate) users: Vec<DiscoveredBackendUser>,
     pub(crate) server_statuses: Vec<ServerUserDiscoveryStatus>,
+    pub(crate) admin_flags_updated: usize,
 }
 
 #[derive(Clone)]
@@ -102,25 +99,54 @@ impl UserAdministration {
 
             match self.fetch_server_users(&server, &admin).await {
                 Ok(remote_users) => {
-                    let count = remote_users.len();
+                    let mut admin_usernames = Vec::new();
+                    let mut non_admin_usernames = Vec::new();
+                    let mut visible_count = 0usize;
+
                     for remote in remote_users {
+                        let policy = remote.policy.as_ref();
+                        let is_admin = policy.is_some_and(|p| p.is_administrator)
+                            || remote
+                                .name
+                                .trim()
+                                .eq_ignore_ascii_case(admin.username.trim());
+                        if is_admin {
+                            admin_usernames.push(remote.name);
+                            continue;
+                        }
+
+                        non_admin_usernames.push(remote.name.clone());
+                        visible_count += 1;
                         let key = (server.id, remote.name.trim().to_ascii_lowercase());
                         let linked_local_users = local_links.get(&key).cloned().unwrap_or_default();
-                        let policy = remote.policy.as_ref();
                         report.users.push(DiscoveredBackendUser {
                             server_id: server.id.as_i64(),
                             server_name: server.name.clone(),
                             remote_user_id: remote.id,
                             username: remote.name,
-                            is_administrator: policy.is_some_and(|p| p.is_administrator),
                             linked_local_users,
                         });
                     }
+
+                    if !admin_usernames
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(admin.username.trim()))
+                    {
+                        admin_usernames.push(admin.username.clone());
+                    }
+                    if let Ok(updated) = self
+                        .users
+                        .sync_backend_admin_flags(server.id, &admin_usernames, &non_admin_usernames)
+                        .await
+                    {
+                        report.admin_flags_updated += updated;
+                    }
+
                     report.server_statuses.push(ServerUserDiscoveryStatus {
                         server_id: server.id.as_i64(),
                         server_name: server.name,
                         has_admin: true,
-                        user_count: count,
+                        user_count: visible_count,
                         error: None,
                     });
                 }
@@ -288,6 +314,21 @@ mod tests {
             .await
             .unwrap();
 
+        let merged_admin = users
+            .create_user("MergedAdmin", &"pw".into())
+            .await
+            .unwrap();
+        users
+            .add_server_mapping(
+                &merged_admin.id,
+                &s1,
+                "alice",
+                &"p3".into(),
+                Some(&mapping_key),
+            )
+            .await
+            .unwrap();
+
         Mock::given(method("POST"))
             .and(path("/Users/AuthenticateByName"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -321,11 +362,12 @@ mod tests {
             .mount(&upstream_b)
             .await;
 
-        let admin = UserAdministration::new(servers, users, admin_key, reqwest::Client::new());
+        let admin =
+            UserAdministration::new(servers, users.clone(), admin_key, reqwest::Client::new());
         let report = admin.discover_backend_users().await;
 
         assert_eq!(report.server_statuses.len(), 3);
-        assert_eq!(report.users.len(), 3);
+        assert_eq!(report.users.len(), 2);
         let dave_a = report
             .users
             .iter()
@@ -338,12 +380,20 @@ mod tests {
             .find(|u| u.server_name == "Apollo" && u.username == "Dav")
             .unwrap();
         assert_eq!(dave_b.linked_local_users, vec!["David".to_string()]);
-        let alice_a = report
-            .users
-            .iter()
-            .find(|u| u.server_name == "CasaVault" && u.username == "alice")
+        // Backend administrators must be hidden from discovery, while existing
+        // merged mappings for them are marked protected.
+        assert!(!report.users.iter().any(|u| u.username == "alice"));
+        let alice_mapping = users
+            .get_server_mapping_by_server_id(&merged_admin.id, s1_id)
+            .await
+            .unwrap()
             .unwrap();
-        assert!(alice_a.linked_local_users.is_empty());
-        assert!(alice_a.is_administrator);
+        assert!(alice_mapping.is_backend_admin);
+        let dave_mapping = users
+            .get_server_mapping_by_server_id(&dave.id, s1_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!dave_mapping.is_backend_admin);
     }
 }

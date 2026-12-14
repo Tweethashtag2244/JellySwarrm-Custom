@@ -75,10 +75,9 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if !crate::auth::credentials::is_argon2_hash(loaded_config.password.as_str()) {
-        let hashed = crate::auth::credentials::hash_argon2_password_async(
-            loaded_config.password.clone(),
-        )
-        .await?;
+        let hashed =
+            crate::auth::credentials::hash_argon2_password_async(loaded_config.password.clone())
+                .await?;
         loaded_config.password = crate::domain::security::Password::from(hashed);
         if std::env::var_os("JELLYSWARRM_PASSWORD").is_none() {
             match crate::config::save_config(&paths, &loaded_config) {
@@ -182,6 +181,16 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let session_store = SqliteStore::new(pool.clone());
     session_store.migrate().await?;
+
+    let management: crate::http::state::ManagementState =
+        axum::extract::FromRef::from_ref(&app_state);
+    let startup_protection = management.admin_protection;
+    tokio::spawn(async move {
+        let updated = startup_protection.sync_all_backend_admin_flags().await;
+        if updated > 0 {
+            info!("Synchronized {updated} backend administrator mapping protection flag(s)");
+        }
+    });
 
     let runtime = super::runtime::ApplicationRuntime::start(
         server_storage,

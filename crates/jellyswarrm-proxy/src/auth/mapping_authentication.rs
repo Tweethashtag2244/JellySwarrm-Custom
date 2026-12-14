@@ -786,6 +786,7 @@ mod tests {
                 .unwrap(),
             },
             credential_format: CredentialFormat::Legacy,
+            is_backend_admin: false,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };

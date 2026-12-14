@@ -4,6 +4,7 @@ use crate::{
         accounts::AuthenticationService,
         admin::{
             libraries::LibraryAdministration,
+            protection::AdminProtectionService,
             servers::{ServerAdministration, ServerCredentials},
             users::UserAdministration,
         },
@@ -128,6 +129,7 @@ pub(crate) struct SettingsState {
     pub(crate) settings: SettingsView,
     pub(crate) configuration: ConfigurationService,
     pub(crate) paths: AdapterPaths,
+    pub(crate) credentials: AdminCredentials,
 }
 
 /// Administration services are built once at startup from the same shared handles.
@@ -149,6 +151,7 @@ pub(crate) struct ManagementState {
     pub(crate) library_views: crate::application::library_views::LibraryViews,
     pub(crate) library_administration: LibraryAdministration,
     pub(crate) user_administration: UserAdministration,
+    pub(crate) admin_protection: AdminProtectionService,
 }
 
 #[cfg(test)]

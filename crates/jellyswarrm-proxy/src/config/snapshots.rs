@@ -254,7 +254,11 @@ mod tests {
     async fn admin_credentials_verify_both_argon2id_and_plaintext() {
         let plain_cfg = AppConfig::default();
         let plain_creds = plain_cfg.admin_credentials();
-        assert!(plain_creds.verify_password(&Password::from("jellyswarrm")).await);
+        assert!(
+            plain_creds
+                .verify_password(&Password::from("jellyswarrm"))
+                .await
+        );
         assert!(!plain_creds.verify_password(&Password::from("wrong")).await);
 
         let hashed = crate::auth::credentials::hash_argon2_password_async(Password::from("s3cr3t"))

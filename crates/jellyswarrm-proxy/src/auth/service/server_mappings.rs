@@ -487,7 +487,7 @@ impl UserAuthorizationService {
     ) -> Result<Option<ServerMapping>, sqlx::Error> {
         let mapping = sqlx::query_as::<_, ServerMapping>(
             r#"
-            SELECT id, user_id, server_id, server_url, mapped_username, mapped_password, auth_method, backend_user_id, encrypted_token, credential_format, created_at, updated_at
+            SELECT id, user_id, server_id, server_url, mapped_username, mapped_password, auth_method, backend_user_id, encrypted_token, credential_format, is_backend_admin, created_at, updated_at
             FROM server_mappings
             WHERE user_id = ? AND server_id = ?
             "#,
@@ -506,6 +506,92 @@ impl UserAuthorizationService {
         }
     }
 
+    pub(crate) async fn get_server_mapping_by_id(
+        &self,
+        mapping_id: i64,
+    ) -> Result<Option<ServerMapping>, sqlx::Error> {
+        let mapping = sqlx::query_as::<_, ServerMapping>(
+            r#"
+            SELECT id, user_id, server_id, server_url, mapped_username, mapped_password, auth_method, backend_user_id, encrypted_token, credential_format, is_backend_admin, created_at, updated_at
+            FROM server_mappings
+            WHERE id = ?
+            "#,
+        )
+        .bind(mapping_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match mapping {
+            Some(mapping) => self
+                .upgrade_legacy_mapping(mapping, None, None)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn set_mapping_backend_admin(
+        &self,
+        mapping_id: i64,
+        is_backend_admin: bool,
+    ) -> Result<(), sqlx::Error> {
+        let _changed = super::AuthChange;
+        sqlx::query("UPDATE server_mappings SET is_backend_admin = ? WHERE id = ?")
+            .bind(is_backend_admin)
+            .bind(mapping_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn sync_backend_admin_flags(
+        &self,
+        server_id: ServerId,
+        admin_usernames: &[String],
+        non_admin_usernames: &[String],
+    ) -> Result<usize, sqlx::Error> {
+        let mut updated = 0usize;
+        let admin_set: std::collections::HashSet<String> = admin_usernames
+            .iter()
+            .map(|u| u.trim().to_ascii_lowercase())
+            .filter(|u| !u.is_empty())
+            .collect();
+        let non_admin_set: std::collections::HashSet<String> = non_admin_usernames
+            .iter()
+            .map(|u| u.trim().to_ascii_lowercase())
+            .filter(|u| !u.is_empty() && !admin_set.contains(u))
+            .collect();
+
+        for name in &admin_set {
+            let res = sqlx::query(
+                "UPDATE server_mappings SET is_backend_admin = TRUE \
+                 WHERE server_id = ? AND lower(trim(mapped_username)) = ? AND is_backend_admin = FALSE",
+            )
+            .bind(server_id.as_i64())
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+            updated += res.rows_affected() as usize;
+        }
+
+        for name in &non_admin_set {
+            let res = sqlx::query(
+                "UPDATE server_mappings SET is_backend_admin = FALSE \
+                 WHERE server_id = ? AND lower(trim(mapped_username)) = ? AND is_backend_admin = TRUE",
+            )
+            .bind(server_id.as_i64())
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+            updated += res.rows_affected() as usize;
+        }
+
+        if updated > 0 {
+            let _changed = super::AuthChange;
+        }
+        Ok(updated)
+    }
+
     /// List all server mappings for a user
     pub(crate) async fn list_server_mappings(
         &self,
@@ -513,7 +599,7 @@ impl UserAuthorizationService {
     ) -> Result<Vec<ServerMapping>, sqlx::Error> {
         let mappings = sqlx::query_as::<_, ServerMapping>(
             r#"
-            SELECT id, user_id, server_id, server_url, mapped_username, mapped_password, auth_method, backend_user_id, encrypted_token, credential_format, created_at, updated_at
+            SELECT id, user_id, server_id, server_url, mapped_username, mapped_password, auth_method, backend_user_id, encrypted_token, credential_format, is_backend_admin, created_at, updated_at
             FROM server_mappings
             WHERE user_id = ?
             ORDER BY server_url

@@ -423,7 +423,10 @@ mod tests {
         let session_key = MappingEncryptionKey::for_authorization_sessions(&secret).unwrap();
 
         let ciphertext = admin_key.encrypt(&Password::from("admin-secret")).unwrap();
-        assert_eq!(admin_key.decrypt(&ciphertext).unwrap().as_str(), "admin-secret");
+        assert_eq!(
+            admin_key.decrypt(&ciphertext).unwrap().as_str(),
+            "admin-secret"
+        );
         assert!(mapping_key.decrypt(&ciphertext).is_err());
         assert!(session_key.decrypt(&ciphertext).is_err());
 

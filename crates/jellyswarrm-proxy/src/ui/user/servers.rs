@@ -152,7 +152,20 @@ pub(crate) async fn finish_quick_connect(
     }
     let encryption_key: crate::domain::security::HashedPassword =
         (&state.credentials.password()).into();
-    state
+    let is_server_admin = state
+        .server_storage
+        .get_server_admin(server.id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|a| {
+            auth.user
+                .name
+                .trim()
+                .eq_ignore_ascii_case(a.username.trim())
+        });
+    let is_backend_admin = auth.user.policy.is_some_and(|p| p.is_administrator) || is_server_admin;
+    let mapping_id = state
         .user_authorization
         .add_quick_connect_mapping(
             &user.id,
@@ -167,6 +180,12 @@ pub(crate) async fn finish_quick_connect(
             error!("Failed to save Quick Connect mapping: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    if is_backend_admin {
+        let _ = state
+            .user_authorization
+            .set_mapping_backend_admin(mapping_id, true)
+            .await;
+    }
     Ok(Json(QuickConnectProgress {
         status: "connected",
         code: None,
@@ -261,7 +280,20 @@ pub(crate) async fn connect_server(
     };
 
     match client.authenticate_by_name(&form.username, form.password.as_str()).await {
-        Ok(_) => {
+        Ok(auth_user) => {
+            let is_server_admin = state
+                .server_storage
+                .get_server_admin(server.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|a| {
+                    form.username
+                        .trim()
+                        .eq_ignore_ascii_case(a.username.trim())
+                });
+            let is_backend_admin =
+                auth_user.policy.is_some_and(|p| p.is_administrator) || is_server_admin;
             // Credentials valid, create mapping
             let mapping_key = user.local_credential.mapping_key();
             match state
@@ -275,7 +307,13 @@ pub(crate) async fn connect_server(
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(mapping_id) => {
+                    if is_backend_admin {
+                        let _ = state
+                            .user_authorization
+                            .set_mapping_backend_admin(mapping_id, true)
+                            .await;
+                    }
                     info!(
                         "Created mapping for user {} to server {}",
                         user.username, server.name

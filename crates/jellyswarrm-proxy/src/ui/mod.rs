@@ -86,6 +86,10 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             axum::routing::delete(admin::users::delete_mapping),
         )
         .route(
+            "/users/{user_id}/mappings/{mapping_id}/delete",
+            post(admin::users::delete_mapping_confirmed),
+        )
+        .route(
             "/users/{user_id}/servers/{server_id}/libraries",
             post(admin::users::update_user_server_libraries),
         )
@@ -97,12 +101,24 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             "/users/{user_id}/sessions",
             axum::routing::delete(admin::users::delete_sessions),
         )
+        .route(
+            "/users/{user_id}/sessions/reset",
+            post(admin::users::delete_sessions_confirmed),
+        )
         .route("/servers", get(admin::servers::servers_page))
         .route("/servers", post(admin::servers::add_server))
         .route("/servers/list", get(admin::servers::get_server_list))
         .route(
             "/servers/{id}",
             axum::routing::delete(admin::servers::delete_server),
+        )
+        .route(
+            "/servers/{id}/delete",
+            post(admin::servers::delete_server_confirmed),
+        )
+        .route(
+            "/servers/{id}/settings",
+            post(admin::servers::update_server_settings),
         )
         .route(
             "/servers/{id}/priority",
@@ -119,6 +135,10 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
         .route(
             "/servers/{id}/admin",
             axum::routing::delete(admin::servers::delete_server_admin),
+        )
+        .route(
+            "/servers/{id}/admin/delete",
+            post(admin::servers::delete_server_admin_confirmed),
         )
         .route("/libraries", get(admin::libraries::libraries_page))
         .route("/libraries/check", get(admin::libraries::check_libraries))

@@ -2,7 +2,7 @@
 use askama::Template;
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header::HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     Form,
 };
@@ -11,6 +11,7 @@ use tracing::error;
 
 use crate::{
     config::service::{ConfigurationError, SettingsUpdate},
+    domain::security::Password,
     http::state::SettingsState,
 };
 
@@ -68,12 +69,45 @@ pub(crate) struct SaveForm {
     pub(crate) deduplicate_media: bool,
     #[serde(default)]
     pub(crate) prefer_best_version: bool,
+    #[serde(default)]
+    pub(crate) admin_password: String,
 }
 
 pub(crate) async fn save_settings(
     State(state): State<SettingsState>,
     Form(form): Form<SaveForm>,
 ) -> Response {
+    if form.admin_password.is_empty()
+        || !state
+            .credentials
+            .verify_password(&Password::from(form.admin_password))
+            .await
+    {
+        let mut response = (
+            StatusCode::FORBIDDEN,
+            Html(
+                "<div id=\"settings-messages\" hx-swap-oob=\"outerHTML\" class=\"alert alert-error\">Incorrect Jellyswarrm admin password. Settings were not saved.</div>",
+            ),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert("X-Jellyswarrm-Swap-Error", HeaderValue::from_static("true"));
+        response
+            .headers_mut()
+            .insert("HX-Reswap", HeaderValue::from_static("none"));
+        let payload = serde_json::json!({
+            "admin-popup": {
+                "message": "Incorrect Jellyswarrm admin password. Settings were not saved.",
+            }
+        })
+        .to_string();
+        if let Ok(value) = HeaderValue::from_str(&payload) {
+            response.headers_mut().insert("HX-Trigger", value);
+        }
+        return response;
+    }
+
     let save_result = state
         .configuration
         .save(SettingsUpdate {
@@ -187,5 +221,60 @@ mod tests {
         }))
         .unwrap();
         assert!(form.prefer_best_version);
+    }
+
+    #[tokio::test]
+    async fn save_settings_requires_valid_argon2id_admin_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::new(dir.path().to_path_buf());
+        let hashed =
+            crate::auth::credentials::hash_argon2_password_async(Password::from("top-secret"))
+                .await
+                .unwrap();
+        let cfg = crate::config::AppConfig {
+            password: Password::from(hashed),
+            ..Default::default()
+        };
+        let credentials = cfg.admin_credentials();
+        let startup = cfg.startup_config();
+        let shared = std::sync::Arc::new(tokio::sync::RwLock::new(cfg));
+        let state = SettingsState {
+            settings: crate::config::SettingsView::new(shared.clone()),
+            configuration: crate::config::service::ConfigurationService::new(shared.clone(), paths),
+            paths: crate::http::state::AdapterPaths::new(&startup),
+            credentials,
+        };
+
+        let rejected = save_settings(
+            State(state.clone()),
+            Form(SaveForm {
+                public_address: "https://evil".into(),
+                server_name: "Hacked".into(),
+                include_server_name_in_media: true,
+                auto_create_users_on_login: true,
+                deduplicate_media: true,
+                prefer_best_version: false,
+                admin_password: "wrong".into(),
+            }),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        assert_eq!(shared.read().await.server_name, "Jellyswarrm Proxy");
+
+        let ok = save_settings(
+            State(state),
+            Form(SaveForm {
+                public_address: "https://good".into(),
+                server_name: "Verified Swarm".into(),
+                include_server_name_in_media: true,
+                auto_create_users_on_login: true,
+                deduplicate_media: true,
+                prefer_best_version: false,
+                admin_password: "top-secret".into(),
+            }),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(shared.read().await.server_name, "Verified Swarm");
     }
 }

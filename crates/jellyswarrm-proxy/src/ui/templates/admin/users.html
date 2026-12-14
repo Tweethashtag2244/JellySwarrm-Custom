@@ -87,7 +87,7 @@
     <div style="display:flex; align-items:center; justify-content:space-between; gap:1rem; margin-bottom:0.5rem;">
         <div>
             <h2 id="discovered-users-heading" style="margin-bottom:0.15rem;">Backend Server Users</h2>
-            <small>Users pulled from connected servers using stored server admin credentials.</small>
+            <small>Users pulled from connected servers using stored server admin credentials. Administrator accounts are hidden from discovery for security.</small>
         </div>
         <button
             type="button"
@@ -106,7 +106,7 @@
 <hr />
 
 <h2 id="users-heading" style="margin-bottom:.5rem;">Users</h2>
-<section id="user-list" hx-get="/{{ ui_route }}/users/list" hx-trigger="load">
+<section id="user-list" hx-get="/{{ ui_route }}/users/list" hx-trigger="load, refreshUserList from:body">
     <p>Loading users...</p>
 </section>
 

@@ -4,6 +4,7 @@ use crate::{
         self,
         admin::{
             libraries::LibraryAdministration,
+            protection::AdminProtectionService,
             servers::{ServerAdministration, ServerCredentials},
             users::UserAdministration,
         },
@@ -158,16 +159,23 @@ pub(super) fn adapter_state(
         user_administration: UserAdministration::new(
             server_storage.clone(),
             user_authorization.clone(),
+            server_admin_key.clone(),
+            clients.api.clone(),
+        ),
+        admin_protection: AdminProtectionService::new(
+            server_storage.clone(),
+            user_authorization.clone(),
             server_admin_key,
             clients.api.clone(),
         ),
         mapping_authenticator: mapping_authenticator.clone(),
-        credentials,
+        credentials: credentials.clone(),
     };
     let settings_state = SettingsState {
         settings: settings.clone(),
         configuration,
         paths: adapter_paths,
+        credentials,
     };
     let media: application::media_services::MediaServices =
         application::media_services::MediaServiceHandles {
