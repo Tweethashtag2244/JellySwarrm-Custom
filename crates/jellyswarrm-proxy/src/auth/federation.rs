@@ -5,7 +5,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     auth::service::UserAuthorizationService,
-    domain::security::{decrypt_password, HashedPassword, Password},
+    domain::security::{HashedPassword, MappingEncryptionKey, Password},
     servers::storage::{Server, ServerStorageService},
 };
 use jellyfin_api::JellyfinClient;
@@ -46,19 +46,19 @@ impl ServerSyncResult {
 pub(crate) struct FederatedUserService {
     server_storage: Arc<ServerStorageService>,
     user_authorization: Arc<UserAuthorizationService>,
-    credentials: crate::config::AdminCredentials,
+    admin_key: MappingEncryptionKey,
 }
 
 impl FederatedUserService {
     pub(crate) fn new(
         server_storage: Arc<ServerStorageService>,
         user_authorization: Arc<UserAuthorizationService>,
-        credentials: crate::config::AdminCredentials,
+        admin_key: MappingEncryptionKey,
     ) -> Self {
         Self {
             server_storage,
             user_authorization,
-            credentials,
+            admin_key,
         }
     }
 
@@ -77,7 +77,6 @@ impl FederatedUserService {
     async fn lookup_user(
         &self,
         server: &Server,
-        admin_key: &HashedPassword,
         username: &str,
     ) -> Result<(JellyfinClient, Option<String>), ServerSyncResult> {
         let admin = self
@@ -94,7 +93,7 @@ impl FederatedUserService {
                     Some("No admin credentials".into()),
                 )
             })?;
-        let password = decrypt_password(&admin.password, admin_key).map_err(|e| {
+        let password = self.admin_key.decrypt(&admin.password).map_err(|e| {
             error!(
                 "Failed to decrypt admin password for server {}: {e}",
                 server.name
@@ -135,7 +134,6 @@ impl FederatedUserService {
         user_id: &str,
     ) -> Vec<ServerSyncResult> {
         let servers = self.servers_for("sync").await;
-        let admin_key = self.credentials.password().into();
         let mapping_key = HashedPassword::from(password);
         let mut results = Vec::with_capacity(servers.len());
         for server in servers {
@@ -146,7 +144,6 @@ impl FederatedUserService {
                     password,
                     user_id,
                     true,
-                    &admin_key,
                     &mapping_key,
                 )
                 .await,
@@ -165,7 +162,6 @@ impl FederatedUserService {
         user_id: &str,
         create_if_missing: bool,
     ) -> ServerSyncResult {
-        let admin_key = self.credentials.password().into();
         let mapping_key = HashedPassword::from(password);
         self.sync_user_to_server_with_keys(
             server,
@@ -173,7 +169,6 @@ impl FederatedUserService {
             password,
             user_id,
             create_if_missing,
-            &admin_key,
             &mapping_key,
         )
         .await
@@ -187,12 +182,10 @@ impl FederatedUserService {
         password: &Password,
         user_id: &str,
         create_if_missing: bool,
-        admin_key: &HashedPassword,
         mapping_key: &HashedPassword,
     ) -> ServerSyncResult {
         let status = if create_if_missing {
-            let (client, remote_id) =
-                match self.lookup_user(server, admin_key, mapped_username).await {
+            let (client, remote_id) = match self.lookup_user(server, mapped_username).await {
                     Ok(found) => found,
                     Err(result) => {
                         if matches!(result.status, SyncStatus::Skipped) {
@@ -301,10 +294,9 @@ impl FederatedUserService {
         username: &str,
     ) -> Vec<ServerSyncResult> {
         let servers = self.servers_for("delete").await;
-        let admin_key = self.credentials.password().into();
         let mut results = Vec::with_capacity(servers.len());
         for server in servers {
-            let result = match self.lookup_user(&server, &admin_key, username).await {
+            let result = match self.lookup_user(&server, username).await {
                 Err(result) => result,
                 Ok((_, None)) => ServerSyncResult::new(&server, SyncStatus::NotFound, None),
                 Ok((client, Some(id))) => match client.delete_user(&id).await {
@@ -333,11 +325,7 @@ impl FederatedUserService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::{AppConfig, MediaStreamingMode},
-        domain::security::encrypt_password,
-        persistence::MIGRATOR,
-    };
+    use crate::{config::MediaStreamingMode, persistence::MIGRATOR};
     use serde_json::json;
     use wiremock::{
         matchers::{body_partial_json, method, path},
@@ -350,18 +338,18 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let storage = Arc::new(ServerStorageService::new(pool.clone()));
         let users = Arc::new(UserAuthorizationService::new(pool));
-        let credentials = AppConfig::default().admin_credentials();
+        let admin_key = MappingEncryptionKey::for_server_admins(&[7u8; 64]).unwrap();
         let backend = MockServer::start().await;
         let server = storage
             .add_server("media", &backend.uri(), 1, MediaStreamingMode::Proxy)
             .await
             .unwrap();
-        let password = encrypt_password(&"secret".into(), &credentials.password().into()).unwrap();
+        let password = admin_key.encrypt(&"secret".into()).unwrap();
         storage
             .add_server_admin(server, "admin", &password)
             .await
             .unwrap();
-        let service = FederatedUserService::new(storage, users.clone(), credentials);
+        let service = FederatedUserService::new(storage, users.clone(), admin_key);
         for name in ["admin", "existing"] {
             Mock::given(path("/Users/AuthenticateByName"))
                 .and(body_partial_json(json!({"Username":name})))

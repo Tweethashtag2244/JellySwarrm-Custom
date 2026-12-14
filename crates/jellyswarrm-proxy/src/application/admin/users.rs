@@ -5,7 +5,7 @@ use crate::{
     auth::{service::MappingAuth, UserAuthorizationService},
     domain::{
         ids::ServerId,
-        security::{decrypt_password, HashedPassword},
+        security::MappingEncryptionKey,
     },
     servers::{storage::ServerAdmin, Server, ServerStorageService},
 };
@@ -39,7 +39,7 @@ pub(crate) struct BackendUserDiscoveryReport {
 pub(crate) struct UserAdministration {
     servers: Arc<ServerStorageService>,
     users: Arc<UserAuthorizationService>,
-    admin_key: HashedPassword,
+    admin_key: MappingEncryptionKey,
     transport: reqwest::Client,
 }
 
@@ -47,7 +47,7 @@ impl UserAdministration {
     pub(crate) fn new(
         servers: Arc<ServerStorageService>,
         users: Arc<UserAuthorizationService>,
-        admin_key: HashedPassword,
+        admin_key: MappingEncryptionKey,
         transport: reqwest::Client,
     ) -> Self {
         Self {
@@ -179,7 +179,9 @@ impl UserAdministration {
         server: &Server,
         admin: &ServerAdmin,
     ) -> Result<Vec<jellyfin_api::models::User>, String> {
-        let password = decrypt_password(&admin.password, &self.admin_key)
+        let password = self
+            .admin_key
+            .decrypt(&admin.password)
             .map_err(|_| "Could not decrypt server admin credentials".to_string())?;
         let client = jellyfin_api::JellyfinClient::new_with_client(
             server.url.as_str(),
@@ -208,7 +210,7 @@ mod tests {
     use super::*;
     use crate::{
         config::MediaStreamingMode,
-        domain::security::{encrypt_password, Password},
+        domain::security::{HashedPassword, Password},
         persistence::MIGRATOR,
     };
     use wiremock::{
@@ -225,7 +227,8 @@ mod tests {
 
         let servers = Arc::new(ServerStorageService::new(pool.clone()));
         let users = Arc::new(UserAuthorizationService::new(pool));
-        let admin_key = HashedPassword::from(&Password::from("proxy-admin"));
+        let admin_key = MappingEncryptionKey::for_server_admins(&[7u8; 64]).unwrap();
+        let mapping_key = HashedPassword::from(&Password::from("proxy-admin"));
 
         let s1_id = servers
             .add_server(
@@ -259,7 +262,7 @@ mod tests {
             .add_server_admin(
                 s1_id,
                 "admin",
-                &encrypt_password(&"secret1".into(), &admin_key).unwrap(),
+                &admin_key.encrypt(&"secret1".into()).unwrap(),
             )
             .await
             .unwrap();
@@ -267,7 +270,7 @@ mod tests {
             .add_server_admin(
                 s2_id,
                 "admin",
-                &encrypt_password(&"secret2".into(), &admin_key).unwrap(),
+                &admin_key.encrypt(&"secret2".into()).unwrap(),
             )
             .await
             .unwrap();
@@ -277,11 +280,11 @@ mod tests {
 
         let dave = users.create_user("David", &"pw".into()).await.unwrap();
         users
-            .add_server_mapping(&dave.id, &s1, "dave", &"p1".into(), Some(&admin_key))
+            .add_server_mapping(&dave.id, &s1, "dave", &"p1".into(), Some(&mapping_key))
             .await
             .unwrap();
         users
-            .add_server_mapping(&dave.id, &s2, "Dav", &"p2".into(), Some(&admin_key))
+            .add_server_mapping(&dave.id, &s2, "Dav", &"p2".into(), Some(&mapping_key))
             .await
             .unwrap();
 

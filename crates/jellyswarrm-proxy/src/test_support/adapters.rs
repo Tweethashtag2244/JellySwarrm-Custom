@@ -36,6 +36,10 @@ impl AdapterFixture {
         let config = media.config.read().await;
         let paths = AdapterPaths::new(&config.startup_config());
         let credentials = config.admin_credentials();
+        let server_admin_key = crate::domain::security::MappingEncryptionKey::for_server_admins(
+            &config.session_key,
+        )
+        .expect("validated session key");
         drop(config);
         let client = reqwest::Client::new();
         let syncplay = Arc::new(SyncPlayService::with_connections(
@@ -79,7 +83,7 @@ impl AdapterFixture {
             federated_users: Arc::new(FederatedUserService::new(
                 media.server_storage.clone(),
                 media.user_authorization.clone(),
-                credentials.clone(),
+                server_admin_key.clone(),
             )),
             quick_connect: quick_connect.clone(),
             settings: media.services.config.clone(),
@@ -89,7 +93,7 @@ impl AdapterFixture {
             server_credentials: ServerCredentials::new(
                 media.server_storage.clone(),
                 client.clone(),
-                (&credentials.password()).into(),
+                server_admin_key.clone(),
             ),
             server_administration: ServerAdministration::new(
                 media.server_storage.clone(),
@@ -102,13 +106,13 @@ impl AdapterFixture {
                 media.user_authorization.clone(),
                 media.virtual_library_service.clone(),
                 library_views,
-                (&credentials.password()).into(),
+                server_admin_key.clone(),
                 client.clone(),
             ),
             user_administration: crate::application::admin::users::UserAdministration::new(
                 media.server_storage.clone(),
                 media.user_authorization.clone(),
-                (&credentials.password()).into(),
+                server_admin_key,
                 client.clone(),
             ),
             mapping_authenticator,

@@ -64,6 +64,18 @@ pub(crate) fn hash_password(password: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Constant-time secret equality check via SHA-256 digest comparison so
+/// timing does not leak secret length or shared prefixes.
+pub(crate) fn constant_time_eq_secret(a: &str, b: &str) -> bool {
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// A wrapper type for hashed passwords.
 /// This does not contain the plaintext password, only the hashed version.
 #[derive(Clone, PartialEq, Eq, Debug, Hash, Serialize, Deserialize)]
@@ -121,6 +133,10 @@ impl MappingEncryptionKey {
 
     pub(crate) fn for_authorization_sessions(session_key: &[u8]) -> Result<Self, EncryptionError> {
         Self::derive(session_key, b"jellyswarrm/authorization-session/v1")
+    }
+
+    pub(crate) fn for_server_admins(session_key: &[u8]) -> Result<Self, EncryptionError> {
+        Self::derive(session_key, b"jellyswarrm/server-admin/v1")
     }
 
     fn derive(session_key: &[u8], purpose: &[u8]) -> Result<Self, EncryptionError> {
@@ -397,5 +413,22 @@ mod tests {
         assert!(!is_legacy_plaintext(&EncryptedPassword::from_raw(
             "0123456789abcdef0123456789abcdef01234567".into()
         )));
+    }
+
+    #[test]
+    fn server_admin_key_is_purpose_separated_and_constant_time_eq_works() {
+        let secret = [9u8; 64];
+        let admin_key = MappingEncryptionKey::for_server_admins(&secret).unwrap();
+        let mapping_key = MappingEncryptionKey::from_session_key(&secret).unwrap();
+        let session_key = MappingEncryptionKey::for_authorization_sessions(&secret).unwrap();
+
+        let ciphertext = admin_key.encrypt(&Password::from("admin-secret")).unwrap();
+        assert_eq!(admin_key.decrypt(&ciphertext).unwrap().as_str(), "admin-secret");
+        assert!(mapping_key.decrypt(&ciphertext).is_err());
+        assert!(session_key.decrypt(&ciphertext).is_err());
+
+        assert!(constant_time_eq_secret("hunter2", "hunter2"));
+        assert!(!constant_time_eq_secret("hunter2", "hunter3"));
+        assert!(!constant_time_eq_secret("hunter2", "hunter20"));
     }
 }
