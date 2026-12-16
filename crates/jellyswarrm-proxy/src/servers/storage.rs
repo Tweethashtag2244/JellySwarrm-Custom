@@ -524,6 +524,14 @@ impl ServerStorageService {
         Ok(result.last_insert_rowid())
     }
 
+    /// Check discovery availability without loading any stored credentials.
+    pub(crate) async fn server_ids_with_admin(&self) -> Result<Vec<ServerId>, sqlx::Error> {
+        let ids = sqlx::query_scalar("SELECT server_id FROM server_admins")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(ids.into_iter().map(ServerId::new).collect())
+    }
+
     pub(crate) async fn get_server_admin(
         &self,
         server_id: ServerId,

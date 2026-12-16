@@ -12,16 +12,13 @@ use std::collections::HashMap;
 use tracing::{error, info};
 
 use crate::{
-    application::admin::{
-        protection::ProtectionError,
-        users::{DiscoveredBackendUser, ServerUserDiscoveryStatus},
-    },
+    application::admin::{protection::ProtectionError, users::DiscoveredBackendUser},
     auth::federation::ServerSyncResult,
     auth::service::{AdminUpdateUserError, LocalUser, LoginScreenError, ServerMapping},
     domain::ids::ServerId,
     domain::security::Password,
     http::state::ManagementState,
-    libraries::service::{normalize_discovered_collection_type, normalize_library_id},
+    libraries::service::normalize_library_id,
     servers::storage::Server,
 };
 
@@ -36,6 +33,7 @@ pub(crate) struct MergeServerOption {
 pub(crate) struct UsersPageTemplate {
     pub(crate) ui_route: String,
     pub(crate) servers: Vec<MergeServerOption>,
+    can_browse_accounts: bool,
 }
 
 pub(crate) struct MergeTargetOption {
@@ -71,6 +69,7 @@ pub(crate) struct UserWithMappings {
     pub(crate) user: LocalUser,
     pub(crate) mappings: Vec<ServerMappingView>,
     pub(crate) available_servers: Vec<Server>, // servers not yet mapped
+    can_choose_account: bool,
     pub(crate) other_users: Vec<MergeTargetOption>,
     pub(crate) total_sessions: i64,
     pub(crate) show_on_login_screen: Option<bool>,
@@ -96,8 +95,7 @@ pub(crate) struct UserItemTemplate {
 #[derive(Template)]
 #[template(path = "admin/discovered_users.html")]
 pub(crate) struct DiscoveredUsersTemplate {
-    pub(crate) discovered_users: Vec<DiscoveredBackendUser>,
-    pub(crate) server_statuses: Vec<ServerUserDiscoveryStatus>,
+    result: Result<Vec<DiscoveredBackendUser>, &'static str>,
 }
 
 #[derive(Deserialize)]
@@ -108,11 +106,23 @@ pub(crate) struct AddUserForm {
     pub(crate) enable_federation: bool,
 }
 
+async fn discovery_servers(state: &ManagementState) -> Vec<ServerId> {
+    state
+        .server_storage
+        .server_ids_with_admin()
+        .await
+        .unwrap_or_else(|e| {
+            error!(%e, "Failed to check server admin configuration");
+            Vec::new()
+        })
+}
+
 pub(crate) async fn create_user_with_mappings(
     state: &ManagementState,
     user: LocalUser,
     servers: &[Server],
     all_users: &[LocalUser],
+    discovery_servers: &[ServerId],
 ) -> UserWithMappings {
     // Session counts keyed by canonical server URL for template display.
     let mut session_counts: HashMap<String, i64> = HashMap::new();
@@ -162,9 +172,10 @@ pub(crate) async fn create_user_with_mappings(
                             LibraryAccessOptionView {
                                 library_id: norm_id,
                                 name: lib.name.clone(),
-                                collection_type: normalize_discovered_collection_type(Some(
-                                    &lib.collection_type,
-                                )),
+                                collection_type: match lib.collection_type.trim() {
+                                    "" => "mixed".to_string(),
+                                    ty => ty.to_ascii_lowercase(),
+                                },
                                 allowed,
                             }
                         })
@@ -241,6 +252,9 @@ pub(crate) async fn create_user_with_mappings(
     UserWithMappings {
         user,
         mappings: mappings_vec,
+        can_choose_account: available_servers
+            .iter()
+            .any(|server| discovery_servers.contains(&server.id)),
         available_servers,
         other_users,
         total_sessions: user_total_sessions,
@@ -257,21 +271,18 @@ pub(crate) async fn users_page(State(state): State<ManagementState>) -> impl Int
         .list_servers()
         .await
         .unwrap_or_default();
-    let mut servers = Vec::with_capacity(raw_servers.len());
-    for server in raw_servers {
-        let has_admin = state
-            .server_storage
-            .get_server_admin(server.id)
-            .await
-            .unwrap_or(None)
-            .is_some();
-        servers.push(MergeServerOption {
+    let configured = discovery_servers(&state).await;
+    let servers: Vec<MergeServerOption> = raw_servers
+        .into_iter()
+        .map(|server| MergeServerOption {
             id: server.id.as_i64(),
             name: server.name,
-            has_admin,
-        });
-    }
+            has_admin: configured.contains(&server.id),
+        })
+        .collect();
+    let can_browse_accounts = servers.iter().any(|server| server.has_admin);
     let template = UsersPageTemplate {
+        can_browse_accounts,
         ui_route: state.paths.ui_route(),
         servers,
     };
@@ -308,7 +319,8 @@ pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> imp
         .list_users()
         .await
         .unwrap_or_default();
-    let uwm = create_user_with_mappings(state, user, &servers, &all_users).await;
+    let configured = discovery_servers(state).await;
+    let uwm = create_user_with_mappings(state, user, &servers, &all_users, &configured).await;
     let template = UserItemTemplate {
         uwm,
         ui_route: state.paths.ui_route(),
@@ -380,9 +392,13 @@ async fn get_user_list_impl(
 
     match state.user_authorization.list_users().await {
         Ok(users) => {
+            let configured = discovery_servers(state).await;
             let mut result = Vec::new();
             for user in &users {
-                result.push(create_user_with_mappings(state, user.clone(), &servers, &users).await);
+                result.push(
+                    create_user_with_mappings(state, user.clone(), &servers, &users, &configured)
+                        .await,
+                );
             }
 
             let template = UserListTemplate {
@@ -612,17 +628,21 @@ pub(crate) async fn get_user_list(State(state): State<ManagementState>) -> impl 
     get_user_list_impl(&state, None).await
 }
 
-/// Discover users across all configured backend servers with admin credentials.
+/// Discover users on a single configured backend server for the account browser modal.
 pub(crate) async fn get_discovered_users(
     State(state): State<ManagementState>,
+    Path(id): Path<ServerId>,
 ) -> impl IntoResponse {
-    let report = state.user_administration.discover_backend_users().await;
-    let template = DiscoveredUsersTemplate {
-        discovered_users: report.users,
-        server_statuses: report.server_statuses,
+    let outcome = state.user_administration.discover_backend_users(id).await;
+    let (result, admin_flags_updated) = match outcome {
+        Ok(discovery) => (Ok(discovery.users), discovery.admin_flags_updated),
+        Err(message) => (Err(message), 0),
     };
-    let mut response = crate::ui::render(template);
-    if report.admin_flags_updated > 0 {
+    let mut response = crate::ui::render(DiscoveredUsersTemplate { result }).into_response();
+    response
+        .headers_mut()
+        .insert("Cache-Control", HeaderValue::from_static("no-store"));
+    if admin_flags_updated > 0 {
         response
             .headers_mut()
             .insert("HX-Trigger", HeaderValue::from_static("refreshUserList"));
@@ -1384,5 +1404,72 @@ mod tests {
             .status(),
             StatusCode::OK
         );
+    }
+
+    async fn html(response: impl IntoResponse) -> String {
+        let response = response.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovery_controls_require_an_eligible_server_and_preserve_manual_entry() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let config = AppConfig::default();
+        let key =
+            crate::domain::security::MappingEncryptionKey::for_server_admins(&config.session_key)
+                .unwrap();
+        let password = key.encrypt(&"secret".into()).unwrap();
+        let state = AdapterFixture::new(pool, config).await.management;
+        let servers = &state.server_storage;
+        let id = servers
+            .add_server("Home", "http://home.test", 100, MediaStreamingMode::Proxy)
+            .await
+            .unwrap();
+        servers
+            .add_server(
+                "Archive",
+                "http://archive.test",
+                50,
+                MediaStreamingMode::Proxy,
+            )
+            .await
+            .unwrap();
+        let user = state
+            .user_authorization
+            .create_user("David", &"local".into())
+            .await
+            .unwrap();
+
+        let page = async || html(users_page(State(state.clone())).await).await;
+        let list = async || html(get_user_list(State(state.clone())).await).await;
+        assert!(!page().await.contains("Browse server accounts"));
+        let manual = list().await;
+        assert!(!manual.contains("Choose server account"));
+        assert!(manual.contains("name=\"mapped_username\""));
+
+        servers
+            .add_server_admin(id, "admin", &password)
+            .await
+            .unwrap();
+        assert!(page().await.contains("Browse server accounts"));
+        assert!(list().await.contains("Choose server account"));
+
+        let server = servers.get_server_by_id(id).await.unwrap().unwrap();
+        state
+            .user_authorization
+            .add_server_mapping(&user.id, &server, "Dave", &"remote".into(), None)
+            .await
+            .unwrap();
+        let item = html(get_user_item(&state, &user.id).await).await;
+        assert!(!item.contains("Choose server account"));
+        assert!(item.contains("Archive"));
+        assert!(page().await.contains("Browse server accounts"));
+        servers.delete_server_admin(id).await.unwrap();
+        assert!(!page().await.contains("Browse server accounts"));
     }
 }

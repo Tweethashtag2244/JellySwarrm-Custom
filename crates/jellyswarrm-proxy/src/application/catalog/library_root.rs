@@ -8,19 +8,18 @@ use crate::{
     application::media_services::MediaServices,
     application::request::input::OperationRequest,
     libraries::service::{
-        automatic_library_key, normalize_library_id, AutomaticVirtualLibrary, LibraryIndex,
-        VirtualLibraryAccessScope, VirtualLibraryResolution,
+        automatic_library_key, display_collection_type, normalize_library_id,
+        AutomaticVirtualLibrary, LibraryIndex, VirtualLibraryAccessScope, VirtualLibraryResolution,
     },
     media::presentation::CatalogItem,
-    protocol::models::MediaItem,
+    protocol::models::{enums::CollectionType, MediaItem},
     servers::compare_routes,
 };
 
 use super::{
     fetch::{fetch_inventory, process_items_response_json, FetchedCatalog, RawServerItems},
     finalize_snapshot_response,
-    library_resolution::library_metadata,
-    library_resolution::CatalogFetchTarget,
+    library_resolution::{is_library_folder, library_metadata, CatalogFetchTarget},
     postprocessing::FederatedItems,
     snapshots::SnapshotResponse,
 };
@@ -114,6 +113,7 @@ pub(super) async fn build(
     let grouped = automatic || !index.groups.is_empty();
     let mut groups: BTreeMap<FolderGroup, Vec<ServerMediaItem>> = BTreeMap::new();
     let mut interleaved = Vec::new();
+    let access_scope = request.context.access_scope().cloned();
     let original_request = request.original_request;
     let auth = crate::protocol::caller::JellyfinAuthorization::from_headers_url(
         original_request.headers(),
@@ -149,27 +149,20 @@ pub(super) async fn build(
                 if !grouped {
                     return (true, None);
                 }
-                if let Some((kind, name)) = meta {
-                    if let Some(position) = index.compatible_position(server.id, &item.id, kind) {
-                        return (true, Some(FolderGroup::Configured(position)));
-                    }
-                    let key = if automatic {
-                        automatic_library_key(kind, name)
-                    } else {
-                        format!("{}:{}", server.id, normalize_library_id(&item.id))
-                    };
-                    return (true, Some(FolderGroup::Unassigned(key)));
-                }
-                if is_mixed_folder {
-                    if let Some(position) = index.compatible_position(
-                        server.id,
-                        &item.id,
-                        crate::libraries::service::MIXED_COLLECTION_TYPE,
-                    ) {
+                if is_library_folder(item) && !item.id.trim().is_empty() {
+                    if let Some(position) = index.position(server.id, &item.id) {
                         return (true, Some(FolderGroup::Configured(position)));
                     }
                 }
-                (true, None)
+                let Some((kind, name)) = meta else {
+                    return (true, None);
+                };
+                let key = if automatic {
+                    automatic_library_key(kind, name)
+                } else {
+                    format!("{}:{}", server.id, normalize_library_id(&item.id))
+                };
+                (true, Some(FolderGroup::Unassigned(key)))
             })
             .collect();
         process_items_response_json(&mut response, state, &server, token).await?;
@@ -195,17 +188,21 @@ pub(super) async fn build(
         match (key, viewer) {
             (FolderGroup::Configured(position), _) => {
                 let library = &index.groups[position].0;
-                let mut merged = merge_virtual_library_items(
+                let resolved_type = match state
+                    .virtual_library_service
+                    .resolve(&library.virtual_id, access_scope.as_ref())
+                    .await
+                    .map_err(ApplicationError::Storage)?
+                {
+                    VirtualLibraryResolution::Resolved(resolved) => Some(resolved.collection_type),
+                    _ => None,
+                };
+                library_items.push(merge_virtual_library_items(
                     group,
                     library.name.clone(),
                     library.virtual_id.clone(),
-                )?;
-                if library.collection_type.as_deref().is_some_and(|ty| {
-                    ty.eq_ignore_ascii_case(crate::libraries::service::MIXED_COLLECTION_TYPE)
-                }) {
-                    merged.collection_type = None;
-                }
-                library_items.push(merged);
+                    resolved_type.as_ref().map(|ty| ty.as_deref()),
+                )?);
             }
             (FolderGroup::Unassigned(key), Some(scope)) => {
                 if let Some(library) = automatic_group(state, &index, &key, &group, scope).await? {
@@ -214,6 +211,7 @@ pub(super) async fn build(
                         group,
                         library.name,
                         library.virtual_id,
+                        None,
                     )?);
                 } else {
                     library_items.extend(
@@ -259,10 +257,19 @@ pub(super) fn merge_virtual_library_items(
     mut group: Vec<ServerMediaItem>,
     display_name: String,
     virtual_id: String,
+    resolved_collection_type: Option<Option<&str>>,
 ) -> Result<CatalogItem, ApplicationError> {
     let preferred = preferred_library_source_index(&group).ok_or(
         ApplicationError::MissingIdentity("preferred library source"),
     )?;
+    let effective_type = match resolved_collection_type {
+        Some(resolved) => resolved.map(str::to_owned),
+        None => display_collection_type(
+            group
+                .iter()
+                .map(|m| m.item.collection_type.as_ref().map(CollectionType::as_str)),
+        ),
+    };
     let artwork = preferred_library_image_source_index(&group).map(|i| {
         let source = &group[i].item;
         (
@@ -280,6 +287,7 @@ pub(super) fn merge_virtual_library_items(
     item.display_preferences_id = Some(virtual_id);
     item.name = Some(display_name.clone());
     item.sort_name = Some(display_name.to_lowercase());
+    item.collection_type = effective_type.as_deref().map(CollectionType::from_name);
     item.child_count = Some(total_child_count);
     // Metadata stays on the preferred source. Artwork falls back to the next-best
     // server that actually has a Primary image; the concrete member ID also

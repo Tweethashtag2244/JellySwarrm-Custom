@@ -70,7 +70,10 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
         .route("/users", post(admin::users::add_user))
         .route("/users/merge", post(admin::users::merge_create_user))
         .route("/users/list", get(admin::users::get_user_list))
-        .route("/users/discovered", get(admin::users::get_discovered_users))
+        .route(
+            "/users/discovered/{server_id}",
+            get(admin::users::get_discovered_users),
+        )
         .route("/users/{id}/delete", post(admin::users::delete_user))
         .route(
             "/users/{user_id}/account",
