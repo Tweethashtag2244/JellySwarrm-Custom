@@ -112,7 +112,10 @@ async fn discovery_servers(state: &ManagementState) -> Vec<ServerId> {
         .server_ids_with_admin()
         .await
         .unwrap_or_else(|e| {
-            error!(%e, "Failed to check server admin configuration");
+            error!(
+                error = &e as &dyn std::error::Error,
+                "Failed to check server admin configuration"
+            );
             Vec::new()
         })
 }
@@ -266,13 +269,18 @@ pub(crate) async fn create_user_with_mappings(
 
 /// Main users page
 pub(crate) async fn users_page(State(state): State<ManagementState>) -> impl IntoResponse {
-    let raw_servers = state
-        .server_storage
-        .list_servers()
-        .await
-        .unwrap_or_default();
+    let servers = match state.server_storage.list_servers().await {
+        Ok(servers) => servers,
+        Err(e) => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "Failed to list servers for account discovery"
+            );
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
+        }
+    };
     let configured = discovery_servers(&state).await;
-    let servers: Vec<MergeServerOption> = raw_servers
+    let servers: Vec<MergeServerOption> = servers
         .into_iter()
         .map(|server| MergeServerOption {
             id: server.id.as_i64(),

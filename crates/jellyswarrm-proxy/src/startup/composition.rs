@@ -6,8 +6,10 @@ use crate::{
             libraries::LibraryAdministration,
             protection::AdminProtectionService,
             servers::{ServerAdministration, ServerCredentials},
+            statistics::StatisticsAdministration,
             users::UserAdministration,
         },
+        bandwidth::ConnectionSpeeds,
         client_sessions::{access::MediaAccess, SessionOperations},
         syncplay::SyncPlayOperations,
     },
@@ -15,6 +17,7 @@ use crate::{
         federation::FederatedUserService, mapping_authentication::MappingAuthenticator,
         quick_connect::QuickConnectStorage, UserAuthorizationService,
     },
+    bandwidth::BandwidthService,
     client_sessions,
     config::{AppConfig, Paths, SettingsView},
     domain::security::MappingEncryptionKey,
@@ -23,6 +26,7 @@ use crate::{
     media::MediaStorageService,
     playback::PlaybackRegistry,
     servers::ServerStorageService,
+    statistics::StatisticsService,
     syncplay::SyncPlayService,
     translation::{
         request_analyzer::RequestAnalyzer, request_processor::RequestProcessor,
@@ -33,9 +37,11 @@ use std::sync::Arc;
 
 pub(super) struct HttpClients {
     pub(super) api: reqwest::Client,
+    pub(super) hls: reqwest::Client,
     pub(super) streaming: reqwest::Client,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn adapter_state(
     clients: HttpClients,
     config: AppConfig,
@@ -44,6 +50,8 @@ pub(super) fn adapter_state(
     server_storage: Arc<ServerStorageService>,
     media_storage: Arc<MediaStorageService>,
     virtual_library_service: Arc<VirtualLibraryService>,
+    statistics: Arc<StatisticsService>,
+    bandwidth: Arc<BandwidthService>,
 ) -> AppState {
     let credentials = config.admin_credentials();
     let server_admin_key = MappingEncryptionKey::for_server_admins(&config.session_key)
@@ -127,6 +135,7 @@ pub(super) fn adapter_state(
         user_authorization: user_authorization.clone(),
         server_storage: server_storage.clone(),
         virtual_library_service: virtual_library_service.clone(),
+        statistics: statistics.clone(),
         federated_users: Arc::new(FederatedUserService::new(
             server_storage.clone(),
             user_authorization.clone(),
@@ -152,9 +161,19 @@ pub(super) fn adapter_state(
             server_storage.clone(),
             user_authorization.clone(),
             virtual_library_service.clone(),
-            library_views,
+            library_views.clone(),
             server_admin_key.clone(),
             clients.api.clone(),
+        ),
+        statistics_administration: StatisticsAdministration::new(
+            server_storage.clone(),
+            user_authorization.clone(),
+            library_views,
+            statistics.clone(),
+            server_admin_key.clone(),
+            clients.api.clone(),
+            // A statistics page lists every file of its items: allow more time.
+            std::time::Duration::from_secs(startup.timeout.saturating_mul(6).clamp(120, 600)),
         ),
         user_administration: UserAdministration::new(
             server_storage.clone(),
@@ -167,6 +186,11 @@ pub(super) fn adapter_state(
             user_authorization.clone(),
             server_admin_key,
             clients.api.clone(),
+        ),
+        connection_speeds: ConnectionSpeeds::new(
+            bandwidth.clone(),
+            user_authorization.clone(),
+            clients.streaming.clone(),
         ),
         mapping_authenticator: mapping_authenticator.clone(),
         credentials: credentials.clone(),
@@ -181,11 +205,14 @@ pub(super) fn adapter_state(
         application::media_services::MediaServiceHandles {
             mapping_authenticator,
             reqwest_client: clients.api,
+            hls_client: clients.hls,
             streaming_reqwest_client: clients.streaming,
             user_authorization,
             server_storage,
             media_storage,
             virtual_library_service,
+            statistics,
+            bandwidth,
             playback_registry,
             config: settings,
             url_selection: selection,

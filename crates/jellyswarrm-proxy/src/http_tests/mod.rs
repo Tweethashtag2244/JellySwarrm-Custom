@@ -32,6 +32,7 @@ macro_rules! scenario_test {
 }
 
 mod access;
+mod bandwidth;
 mod bodies;
 mod catalog;
 mod client_auth;
@@ -49,6 +50,7 @@ mod pipeline;
 mod preferences;
 mod resources;
 mod sessions;
+mod sign_in;
 pub(crate) mod support;
 mod unauthenticated;
 

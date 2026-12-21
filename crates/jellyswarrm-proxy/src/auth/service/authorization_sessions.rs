@@ -247,6 +247,31 @@ impl UserAuthorizationService {
         Ok((token, first, login_id))
     }
 
+    /// Add a backend to a stored login and tell its clients. Returns whether it
+    /// was added: not if the login ended or already uses that mapping.
+    pub(crate) async fn attach_backend(
+        &self,
+        user: &LocalUser,
+        login_id: i64,
+        device_id: &str,
+        backend: &BackendLogin,
+    ) -> Result<bool, sqlx::Error> {
+        let changed = super::AuthChange;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !self
+            .insert_backend(&mut tx, user, login_id, device_id, backend)
+            .await?
+        {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        drop(changed);
+        let _ = self
+            .library_changes
+            .send((user.id.to_string(), Some(login_id)));
+        Ok(true)
+    }
+
     pub(crate) async fn insert_backend(
         &self,
         tx: &mut sqlx::SqliteConnection,
@@ -258,6 +283,19 @@ impl UserAuthorizationService {
         let Some(mapping_id) = self.validated_login_mapping(tx, user, backend).await? else {
             return Ok(false);
         };
+        let open: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM client_logins WHERE user_id=? AND id=?)
+             AND NOT EXISTS(SELECT 1 FROM login_sessions WHERE login_id=? AND mapping_id=?)",
+        )
+        .bind(&user.id)
+        .bind(login_id)
+        .bind(login_id)
+        .bind(mapping_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !open {
+            return Ok(false);
+        }
         if let Some(guard) = &backend.login.guard {
             let claimed =
                 sqlx::query("DELETE FROM pending_upstream_logouts WHERE id=? AND attempts=0")
@@ -459,6 +497,29 @@ impl UserAuthorizationService {
         user_id: &str,
     ) -> Result<Vec<(AuthorizationSession, Server)>, sqlx::Error> {
         self.get_user_sessions_with(user_id, None).await
+    }
+
+    /// Most recently used login on one backend, whoever owns it.
+    pub(crate) async fn latest_session(
+        &self,
+        server_id: ServerId,
+    ) -> Result<Option<(AuthorizationSession, Server)>, sqlx::Error> {
+        let Some(user) = sqlx::query_scalar::<_, String>(
+            "SELECT a.user_id FROM login_sessions a JOIN server_mappings m ON m.id = a.mapping_id
+             WHERE m.server_id = ? AND (a.expires_at IS NULL OR a.expires_at > ?)
+             ORDER BY a.updated_at DESC, a.id DESC LIMIT 1",
+        )
+        .bind(server_id.as_i64())
+        .bind(chrono::Utc::now())
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let sessions = self.get_user_sessions(&user).await?;
+        Ok(sessions
+            .into_iter()
+            .find(|(_, server)| server.id == server_id))
     }
 
     /// Mapped servers and bindings for one player or integration login.

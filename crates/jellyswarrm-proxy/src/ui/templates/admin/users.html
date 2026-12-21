@@ -28,8 +28,10 @@
             <span data-tooltip="Automatically creates this user on all connected Jellyfin servers where an admin is configured.">Enable Federation</span>
         </label>
     </form>
+</section>
 
-    {% if !servers.is_empty() %}
+{% if !servers.is_empty() %}
+<section id="merge-users" aria-label="Create and merge user across servers">
     <details id="merge-users-details" style="margin-top:1rem;">
         <summary>Create &amp; Merge User Across Servers (Different Usernames)</summary>
         <form hx-post="/{{ ui_route }}/users/merge" hx-target="#user-list" hx-swap="innerHTML" hx-disabled-elt="this" hx-on::after-request="if(event.detail.successful) this.reset()" style="margin-top:0.75rem;">
@@ -78,8 +80,8 @@
             <button type="submit">Create &amp; Link Selected Servers</button>
         </form>
     </details>
-    {% endif %}
 </section>
+{% endif %}
 
 <hr />
 

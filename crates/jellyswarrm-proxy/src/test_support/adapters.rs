@@ -5,6 +5,7 @@ use crate::{
         libraries::LibraryAdministration,
         protection::AdminProtectionService,
         servers::{ServerAdministration, ServerCredentials},
+        statistics::StatisticsAdministration,
     },
     auth::{
         federation::FederatedUserService, mapping_authentication::MappingAuthenticator,
@@ -33,7 +34,7 @@ impl AdapterFixture {
     pub(crate) async fn new(pool: sqlx::SqlitePool, config: AppConfig) -> Self {
         Self::from_media(MediaFixture::new(pool, config)).await
     }
-    pub(crate) async fn from_media(media: MediaFixture) -> Self {
+    pub(crate) async fn from_media(mut media: MediaFixture) -> Self {
         let config = media.config.read().await;
         let paths = AdapterPaths::new(&config.startup_config());
         let credentials = config.admin_credentials();
@@ -55,6 +56,8 @@ impl AdapterFixture {
             client.clone(),
             credentials.password(),
         );
+        // Like production, everything shares one set of mapping locks.
+        media.services.mapping_authenticator = mapping_authenticator.clone();
         let sessions = application::client_sessions::SessionOperations::new(
             media.user_authorization.clone(),
             media.client_sessions.clone(),
@@ -80,6 +83,7 @@ impl AdapterFixture {
             user_authorization: media.user_authorization.clone(),
             server_storage: media.server_storage.clone(),
             virtual_library_service: media.virtual_library_service.clone(),
+            statistics: media.statistics.clone(),
             federated_users: Arc::new(FederatedUserService::new(
                 media.server_storage.clone(),
                 media.user_authorization.clone(),
@@ -105,9 +109,18 @@ impl AdapterFixture {
                 media.server_storage.clone(),
                 media.user_authorization.clone(),
                 media.virtual_library_service.clone(),
-                library_views,
+                library_views.clone(),
                 server_admin_key.clone(),
                 client.clone(),
+            ),
+            statistics_administration: StatisticsAdministration::new(
+                media.server_storage.clone(),
+                media.user_authorization.clone(),
+                library_views,
+                media.statistics.clone(),
+                server_admin_key.clone(),
+                client.clone(),
+                std::time::Duration::from_secs(30),
             ),
             user_administration: crate::application::admin::users::UserAdministration::new(
                 media.server_storage.clone(),
@@ -120,6 +133,11 @@ impl AdapterFixture {
                 media.user_authorization.clone(),
                 server_admin_key,
                 client.clone(),
+            ),
+            connection_speeds: application::bandwidth::ConnectionSpeeds::new(
+                media.bandwidth.clone(),
+                media.user_authorization.clone(),
+                media.streaming_reqwest_client.clone(),
             ),
             mapping_authenticator,
             credentials,

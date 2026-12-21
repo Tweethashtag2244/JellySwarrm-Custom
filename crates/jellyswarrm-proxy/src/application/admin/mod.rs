@@ -1,5 +1,6 @@
-//! Administration workflows for backend servers and virtual libraries.
+//! Administration workflows for backend servers, virtual libraries, users and statistics.
 pub(crate) mod libraries;
 pub(crate) mod protection;
 pub(crate) mod servers;
+pub(crate) mod statistics;
 pub(crate) mod users;
