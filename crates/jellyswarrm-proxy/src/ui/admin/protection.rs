@@ -30,6 +30,21 @@ impl ProtectedAdminRequirement {
     }
 }
 
+pub(crate) const SERVER_ADMIN_PASSWORD_FIELD: &str = "server_admin_password";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MappingProtectionRequirement {
+    None,
+    BackendAdmin(ProtectedAdminRequirement),
+    ServerAdmin {
+        server_id: ServerId,
+        server_name: String,
+        admin_username: String,
+        field_name: String,
+    },
+    FallbackUserAdmins(Vec<ProtectedAdminRequirement>),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ProtectionError {
     #[error(
@@ -212,6 +227,114 @@ impl AdminProtectionService {
         Ok(deduped.into_values().collect())
     }
 
+    /// Determine which admin password(s) gate per-server mapping actions
+    /// (`Library Access` and `Remove`) for `user_id` on `server_id`.
+    pub(crate) async fn mapping_protection_for_user_server(
+        &self,
+        user_id: &str,
+        server_id: ServerId,
+        refresh_live: bool,
+    ) -> Result<MappingProtectionRequirement, ProtectionError> {
+        let protected = self
+            .protected_admins_for_user(user_id, refresh_live)
+            .await?;
+        if protected.is_empty() {
+            return Ok(MappingProtectionRequirement::None);
+        }
+        if let Some(req) = protected.iter().find(|r| r.server_id == server_id).cloned() {
+            return Ok(MappingProtectionRequirement::BackendAdmin(req));
+        }
+        if let Some(server) = self.servers.get_server_by_id(server_id).await? {
+            if let Some(admin) = self.servers.get_server_admin(server_id).await? {
+                return Ok(MappingProtectionRequirement::ServerAdmin {
+                    server_id,
+                    server_name: server.name,
+                    admin_username: admin.username,
+                    field_name: SERVER_ADMIN_PASSWORD_FIELD.to_string(),
+                });
+            }
+        }
+        Ok(MappingProtectionRequirement::FallbackUserAdmins(protected))
+    }
+
+    async fn verify_single_user_admin(
+        &self,
+        req: &ProtectedAdminRequirement,
+        submitted_passwords: &HashMap<String, String>,
+    ) -> Result<(), ProtectionError> {
+        let entered = submitted_passwords
+            .get(&req.field_name)
+            .map(String::as_str)
+            .unwrap_or_default();
+        if entered.is_empty() {
+            return Err(ProtectionError::UserAdminPasswordRequired(Box::new(
+                req.clone(),
+            )));
+        }
+        let Ok(client) = JellyfinClient::new_with_client(
+            req.server_url.as_str(),
+            jellyfin_api::ClientInfo {
+                device_id: format!("jellyswarrm-admin-confirm-{}", uuid::Uuid::new_v4()),
+                ..crate::config::CLIENT_INFO.clone()
+            },
+            self.transport.clone(),
+        ) else {
+            return Err(ProtectionError::UserAdminServerUnreachable(Box::new(
+                req.clone(),
+            )));
+        };
+        match client.authenticate_by_name(&req.username, entered).await {
+            Ok(_) => {
+                let _ = client.logout().await;
+                Ok(())
+            }
+            Err(jellyfin_api::error::Error::AuthenticationFailed(_)) => Err(
+                ProtectionError::InvalidUserAdminPassword(Box::new(req.clone())),
+            ),
+            Err(_) => Err(ProtectionError::UserAdminServerUnreachable(Box::new(
+                req.clone(),
+            ))),
+        }
+    }
+
+    /// Require and verify the appropriate server administrator password for
+    /// per-server mapping actions (`Library Access` and `Remove`).
+    pub(crate) async fn verify_user_server_action_password(
+        &self,
+        user_id: &str,
+        server_id: ServerId,
+        submitted_passwords: &HashMap<String, String>,
+    ) -> Result<(), ProtectionError> {
+        match self
+            .mapping_protection_for_user_server(user_id, server_id, true)
+            .await?
+        {
+            MappingProtectionRequirement::None => Ok(()),
+            MappingProtectionRequirement::BackendAdmin(req) => {
+                self.verify_single_user_admin(&req, submitted_passwords)
+                    .await
+            }
+            MappingProtectionRequirement::ServerAdmin {
+                server_id,
+                field_name,
+                ..
+            } => {
+                self.verify_server_admin_password(
+                    server_id,
+                    submitted_passwords.get(&field_name).map(String::as_str),
+                )
+                .await
+            }
+            MappingProtectionRequirement::FallbackUserAdmins(reqs) => {
+                for req in reqs {
+                    self.verify_single_user_admin(&req, submitted_passwords)
+                        .await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Require and verify live backend passwords for every protected backend
     /// administrator mapping owned by any user in `user_ids`.
     /// Ordinary (non-admin) users pass immediately without extra passwords.
@@ -234,34 +357,8 @@ impl AdminProtectionService {
         }
 
         for req in combined.into_values() {
-            let entered = submitted_passwords
-                .get(&req.field_name)
-                .map(String::as_str)
-                .unwrap_or_default();
-            if entered.is_empty() {
-                return Err(ProtectionError::UserAdminPasswordRequired(Box::new(req)));
-            }
-            let Ok(client) = JellyfinClient::new_with_client(
-                req.server_url.as_str(),
-                jellyfin_api::ClientInfo {
-                    device_id: format!("jellyswarrm-admin-confirm-{}", uuid::Uuid::new_v4()),
-                    ..crate::config::CLIENT_INFO.clone()
-                },
-                self.transport.clone(),
-            ) else {
-                return Err(ProtectionError::UserAdminServerUnreachable(Box::new(req)));
-            };
-            match client.authenticate_by_name(&req.username, entered).await {
-                Ok(_) => {
-                    let _ = client.logout().await;
-                }
-                Err(jellyfin_api::error::Error::AuthenticationFailed(_)) => {
-                    return Err(ProtectionError::InvalidUserAdminPassword(Box::new(req)));
-                }
-                Err(_) => {
-                    return Err(ProtectionError::UserAdminServerUnreachable(Box::new(req)));
-                }
-            }
+            self.verify_single_user_admin(&req, submitted_passwords)
+                .await?;
         }
 
         Ok(())
@@ -634,5 +731,147 @@ mod tests {
                 .status_code(),
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn per_server_mapping_protection_gates_by_target_server_admin_and_skips_ordinary_users() {
+        let casavault_mock = MockServer::start().await;
+        let apollo_mock = MockServer::start().await;
+        let unconfigured_mock = MockServer::start().await;
+
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+
+        let servers = Arc::new(ServerStorageService::new(pool.clone()));
+        let users = Arc::new(UserAuthorizationService::new(pool));
+        let admins = AdminLogins::new(
+            servers.clone(),
+            &[7u8; 64],
+            &"admin".into(),
+            reqwest::Client::new(),
+        );
+        let admin_key = admins.encryption_key().clone();
+
+        let casavault_id = servers
+            .add_server(
+                "CasaVault",
+                &casavault_mock.uri(),
+                100,
+                MediaStreamingMode::Proxy,
+            )
+            .await
+            .unwrap();
+        let apollo_id = servers
+            .add_server(
+                "Apollo",
+                &apollo_mock.uri(),
+                50,
+                MediaStreamingMode::Redirect,
+            )
+            .await
+            .unwrap();
+        let unconfigured_id = servers
+            .add_server(
+                "NoAdminServer",
+                &unconfigured_mock.uri(),
+                10,
+                MediaStreamingMode::Redirect,
+            )
+            .await
+            .unwrap();
+
+        servers
+            .add_server_admin(
+                apollo_id,
+                "jellyswarrm",
+                &admin_key.encrypt(&"apollo-admin-pw".into()).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let casavault = servers
+            .get_server_by_id(casavault_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let apollo = servers.get_server_by_id(apollo_id).await.unwrap().unwrap();
+        let unconfigured = servers
+            .get_server_by_id(unconfigured_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ordinary = users.create_user("Sid", &"pw".into()).await.unwrap();
+        users
+            .add_server_mapping(&ordinary.id, &apollo, "Sid", &"p1".into())
+            .await
+            .unwrap();
+
+        let ansh = users.create_user("ansh", &"pw".into()).await.unwrap();
+        let m_cv = users
+            .add_server_mapping(&ansh.id, &casavault, "ajprox", &"p1".into())
+            .await
+            .unwrap();
+        users
+            .add_server_mapping(&ansh.id, &apollo, "ansh", &"p2".into())
+            .await
+            .unwrap();
+        users
+            .add_server_mapping(&ansh.id, &unconfigured, "ansh", &"p3".into())
+            .await
+            .unwrap();
+        users.set_mapping_backend_admin(m_cv, true).await.unwrap();
+
+        let protection =
+            AdminProtectionService::new(servers, users, admins, reqwest::Client::new());
+
+        // Ordinary user requires no password anywhere.
+        assert_eq!(
+            protection
+                .mapping_protection_for_user_server(&ordinary.id, apollo_id, false)
+                .await
+                .unwrap(),
+            MappingProtectionRequirement::None
+        );
+        protection
+            .verify_user_server_action_password(&ordinary.id, apollo_id, &HashMap::new())
+            .await
+            .unwrap();
+
+        // Admin server (CasaVault -> ajprox) requires ajprox's password.
+        assert!(matches!(
+            protection
+                .mapping_protection_for_user_server(&ansh.id, casavault_id, false)
+                .await
+                .unwrap(),
+            MappingProtectionRequirement::BackendAdmin(ref r)
+                if r.server_id == casavault_id && r.username == "ajprox"
+        ));
+
+        // Non-admin server WITH configured server admin (Apollo) requires Apollo's server admin.
+        assert!(matches!(
+            protection
+                .mapping_protection_for_user_server(&ansh.id, apollo_id, false)
+                .await
+                .unwrap(),
+            MappingProtectionRequirement::ServerAdmin {
+                server_id,
+                ref admin_username,
+                ref field_name,
+                ..
+            } if server_id == apollo_id
+                && admin_username == "jellyswarrm"
+                && field_name == SERVER_ADMIN_PASSWORD_FIELD
+        ));
+
+        // Non-admin server WITHOUT configured server admin falls back to linked user admins.
+        assert!(matches!(
+            protection
+                .mapping_protection_for_user_server(&ansh.id, unconfigured_id, false)
+                .await
+                .unwrap(),
+            MappingProtectionRequirement::FallbackUserAdmins(ref reqs)
+                if reqs.len() == 1 && reqs[0].server_id == casavault_id && reqs[0].username == "ajprox"
+        ));
     }
 }

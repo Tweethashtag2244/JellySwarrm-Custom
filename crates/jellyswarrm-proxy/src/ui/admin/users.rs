@@ -25,7 +25,9 @@ use crate::{
     servers::Server,
     services::Services,
     ui::{
-        admin::protection::ProtectionError, render, server_mappings::ServerMappingError,
+        admin::protection::{MappingProtectionRequirement, ProtectionError},
+        render,
+        server_mappings::ServerMappingError,
         state::ManagementState,
     },
 };
@@ -56,6 +58,11 @@ pub(crate) struct LibraryAccessOptionView {
     pub(crate) allowed: bool,
 }
 
+pub(crate) struct PasswordPromptView {
+    pub(crate) label: String,
+    pub(crate) field_name: String,
+}
+
 pub(crate) struct ServerMappingView {
     pub(crate) mapping: ServerMapping,
     pub(crate) server: Server,
@@ -65,6 +72,36 @@ pub(crate) struct ServerMappingView {
     pub(crate) total_libraries: usize,
     pub(crate) libraries: Vec<LibraryAccessOptionView>,
     pub(crate) is_backend_admin: bool,
+    pub(crate) action_password_prompts: Vec<PasswordPromptView>,
+}
+
+fn prompts_from_mapping_protection(req: MappingProtectionRequirement) -> Vec<PasswordPromptView> {
+    match req {
+        MappingProtectionRequirement::None => Vec::new(),
+        MappingProtectionRequirement::BackendAdmin(r) => vec![PasswordPromptView {
+            label: format!("Admin password for '{}' on {}", r.username, r.server_name),
+            field_name: r.field_name,
+        }],
+        MappingProtectionRequirement::ServerAdmin {
+            server_name,
+            admin_username,
+            field_name,
+            ..
+        } => vec![PasswordPromptView {
+            label: format!(
+                "Server admin password for '{}' on {}",
+                admin_username, server_name
+            ),
+            field_name,
+        }],
+        MappingProtectionRequirement::FallbackUserAdmins(reqs) => reqs
+            .into_iter()
+            .map(|r| PasswordPromptView {
+                label: format!("Admin password for '{}' on {}", r.username, r.server_name),
+                field_name: r.field_name,
+            })
+            .collect(),
+    }
 }
 
 pub(crate) struct ProtectedAdminView {
@@ -160,6 +197,21 @@ pub(crate) async fn create_user_with_mappings(
         .await
         .unwrap_or_default();
 
+    let protected_reqs = state
+        .admin_protection
+        .protected_admins_for_user(&user.id, false)
+        .await
+        .unwrap_or_default();
+    let protected_admins: Vec<ProtectedAdminView> = protected_reqs
+        .iter()
+        .map(|req| ProtectedAdminView {
+            server_name: req.server_name.clone(),
+            username: req.username.clone(),
+            field_name: req.field_name.clone(),
+        })
+        .collect();
+    let is_protected_admin = !protected_admins.is_empty();
+
     let mappings_fetch = state
         .user_authorization
         .list_server_mappings(&user.id)
@@ -193,6 +245,20 @@ pub(crate) async fn create_user_with_mappings(
                     let total_libraries = server_libs.len();
                     let allowed_count = server_libs.iter().filter(|l| l.allowed).count();
                     let is_backend_admin = mapping.is_backend_admin;
+                    let mapping_req = state
+                        .admin_protection
+                        .mapping_protection_for_user_server(&user.id, server.id, false)
+                        .await
+                        .unwrap_or_else(|_| {
+                            if protected_reqs.is_empty() {
+                                MappingProtectionRequirement::None
+                            } else {
+                                MappingProtectionRequirement::FallbackUserAdmins(
+                                    protected_reqs.clone(),
+                                )
+                            }
+                        });
+                    let action_password_prompts = prompts_from_mapping_protection(mapping_req);
                     mappings_vec.push(ServerMappingView {
                         mapping,
                         server: server.clone(),
@@ -202,6 +268,7 @@ pub(crate) async fn create_user_with_mappings(
                         total_libraries,
                         libraries: server_libs,
                         is_backend_admin,
+                        action_password_prompts,
                     });
                     mapped_server_ids.push(server.id);
                 }
@@ -223,19 +290,6 @@ pub(crate) async fn create_user_with_mappings(
         .await
         .inspect_err(|e| error!("Failed to read login screen visibility: {}", e))
         .ok();
-    let protected_admins: Vec<ProtectedAdminView> = state
-        .admin_protection
-        .protected_admins_for_user(&user.id, false)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|req| ProtectedAdminView {
-            server_name: req.server_name,
-            username: req.username,
-            field_name: req.field_name,
-        })
-        .collect();
-    let is_protected_admin = !protected_admins.is_empty();
 
     let mut other_users = Vec::new();
     for other in all_users {
@@ -863,7 +917,7 @@ pub(crate) async fn update_user_server_libraries(
     let params = parse_form_params(&body);
     if let Err(err) = state
         .admin_protection
-        .verify_user_admin_passwords(&[&user_id], &params)
+        .verify_user_server_action_password(&user_id, server_id, &params)
         .await
     {
         return protection_error_popup(err);
@@ -935,12 +989,12 @@ async fn delete_mapping_with_params(
     mapping_id: i64,
     params: &HashMap<String, String>,
 ) -> Response {
-    match state
+    let mapping = match state
         .user_authorization
         .get_server_mapping_by_id(mapping_id)
         .await
     {
-        Ok(Some(mapping)) if mapping.user_id.as_str() == user_id => {}
+        Ok(Some(mapping)) if mapping.user_id.as_str() == user_id => mapping,
         Ok(Some(_)) | Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -956,11 +1010,11 @@ async fn delete_mapping_with_params(
             )
                 .into_response();
         }
-    }
+    };
 
     if let Err(err) = state
         .admin_protection
-        .verify_user_admin_passwords(&[user_id], params)
+        .verify_user_server_action_password(user_id, mapping.server_id, params)
         .await
     {
         return protection_error_popup(err);
@@ -1517,6 +1571,273 @@ mod tests {
                 State(state),
                 Path((protected.id.to_string(), prot_mapping)),
                 format!("{field}=ace-secret"),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn per_server_library_access_and_mapping_removal_use_respective_server_admin_passwords() {
+        let casavault_mock = MockServer::start().await;
+        let apollo_mock = MockServer::start().await;
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let fixture = AdapterFixture::new(pool, AppConfig::default()).await;
+        let state = fixture.management.clone();
+        let admin_key = state.admins.encryption_key().clone();
+
+        let casavault_id = state
+            .server_storage
+            .add_server(
+                "CasaVault",
+                &casavault_mock.uri(),
+                100,
+                MediaStreamingMode::Proxy,
+            )
+            .await
+            .unwrap();
+        let apollo_id = state
+            .server_storage
+            .add_server(
+                "Apollo",
+                &apollo_mock.uri(),
+                50,
+                MediaStreamingMode::Redirect,
+            )
+            .await
+            .unwrap();
+
+        state
+            .server_storage
+            .add_server_admin(
+                apollo_id,
+                "jellyswarrm",
+                &admin_key.encrypt(&"apollo-admin-pw".into()).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let casavault = state
+            .server_storage
+            .get_server_by_id(casavault_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let apollo = state
+            .server_storage
+            .get_server_by_id(apollo_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ansh = state
+            .user_authorization
+            .create_user("ansh", &"pw".into())
+            .await
+            .unwrap();
+        let m_cv = state
+            .user_authorization
+            .add_server_mapping(&ansh.id, &casavault, "ajprox", &"p1".into())
+            .await
+            .unwrap();
+        let m_ap = state
+            .user_authorization
+            .add_server_mapping(&ansh.id, &apollo, "ansh", &"p2".into())
+            .await
+            .unwrap();
+        state
+            .user_authorization
+            .set_mapping_backend_admin(m_cv, true)
+            .await
+            .unwrap();
+
+        let sid = state
+            .user_authorization
+            .create_user("Sid", &"pw".into())
+            .await
+            .unwrap();
+        state
+            .user_authorization
+            .add_server_mapping(&sid.id, &apollo, "Sid", &"p3".into())
+            .await
+            .unwrap();
+
+        // Mock CasaVault auth for ajprox.
+        Mock::given(method("POST"))
+            .and(path("/Users/AuthenticateByName"))
+            .and(body_partial_json(
+                serde_json::json!({"Username": "ajprox", "Pw": "ajprox-pw"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "AccessToken": "tok-cv",
+                "User": {"Id": "u-cv", "Name": "ajprox", "Policy": {"IsAdministrator": true}}
+            })))
+            .mount(&casavault_mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/Users/AuthenticateByName"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&casavault_mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/Sessions/Logout"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&casavault_mock)
+            .await;
+
+        // Mock Apollo auth for jellyswarrm server admin.
+        Mock::given(method("POST"))
+            .and(path("/Users/AuthenticateByName"))
+            .and(body_partial_json(
+                serde_json::json!({"Username": "jellyswarrm", "Pw": "apollo-admin-pw"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "AccessToken": "tok-ap",
+                "User": {"Id": "u-ap", "Name": "jellyswarrm", "Policy": {"IsAdministrator": true}}
+            })))
+            .mount(&apollo_mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/Users/AuthenticateByName"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&apollo_mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/Sessions/Logout"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&apollo_mock)
+            .await;
+
+        let all_users = state.user_authorization.list_users().await.unwrap();
+        let all_servers = state.server_storage.list_servers().await.unwrap();
+
+        let ansh_html = UserItemTemplate {
+            uwm: create_user_with_mappings(&state, ansh.clone(), &all_servers, &all_users, &[])
+                .await,
+            ui_route: "ui".to_string(),
+        }
+        .render()
+        .unwrap();
+        let ansh_html_unescaped = ansh_html.replace("&#x27;", "'").replace("&#39;", "'");
+        assert!(
+            ansh_html_unescaped.contains("Admin password for 'ajprox' on CasaVault"),
+            "missing CasaVault admin prompt in:\n{ansh_html_unescaped}"
+        );
+        assert!(
+            ansh_html_unescaped.contains("Server admin password for 'jellyswarrm' on Apollo"),
+            "missing Apollo server admin prompt in:\n{ansh_html_unescaped}"
+        );
+
+        let sid_html = UserItemTemplate {
+            uwm: create_user_with_mappings(&state, sid.clone(), &all_servers, &all_users, &[])
+                .await,
+            ui_route: "ui".to_string(),
+        }
+        .render()
+        .unwrap();
+        assert!(!sid_html.contains("Admin password for"));
+        assert!(!sid_html.contains("Server admin password for"));
+
+        let cv_field =
+            crate::ui::admin::protection::ProtectedAdminRequirement::field_name_for_server(
+                casavault_id,
+            );
+        let ap_field = crate::ui::admin::protection::SERVER_ADMIN_PASSWORD_FIELD;
+
+        // Apollo Library Access for ansh rejects empty & ajprox's password, accepts Apollo server admin.
+        assert_eq!(
+            update_user_server_libraries(
+                State(state.clone()),
+                Path((ansh.id.to_string(), apollo_id)),
+                "allow_all_libraries=true".to_string(),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            update_user_server_libraries(
+                State(state.clone()),
+                Path((ansh.id.to_string(), apollo_id)),
+                format!("allow_all_libraries=true&{cv_field}=ajprox-pw"),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            update_user_server_libraries(
+                State(state.clone()),
+                Path((ansh.id.to_string(), apollo_id)),
+                format!("allow_all_libraries=true&{ap_field}=apollo-admin-pw"),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        // CasaVault Library Access for ansh rejects empty & Apollo server admin, accepts ajprox.
+        assert_eq!(
+            update_user_server_libraries(
+                State(state.clone()),
+                Path((ansh.id.to_string(), casavault_id)),
+                "allow_all_libraries=true".to_string(),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            update_user_server_libraries(
+                State(state.clone()),
+                Path((ansh.id.to_string(), casavault_id)),
+                format!("allow_all_libraries=true&{ap_field}=apollo-admin-pw"),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            update_user_server_libraries(
+                State(state.clone()),
+                Path((ansh.id.to_string(), casavault_id)),
+                format!("allow_all_libraries=true&{cv_field}=ajprox-pw"),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        // Removing Apollo mapping for ansh rejects ajprox's password, accepts Apollo server admin.
+        assert_eq!(
+            delete_mapping_confirmed(
+                State(state.clone()),
+                Path((ansh.id.to_string(), m_ap)),
+                format!("{cv_field}=ajprox-pw"),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            delete_mapping_confirmed(
+                State(state.clone()),
+                Path((ansh.id.to_string(), m_ap)),
+                format!("{ap_field}=apollo-admin-pw"),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        // Ordinary user Sid succeeds with no password.
+        assert_eq!(
+            update_user_server_libraries(
+                State(state),
+                Path((sid.id.to_string(), apollo_id)),
+                "allow_all_libraries=true".to_string(),
             )
             .await
             .status(),

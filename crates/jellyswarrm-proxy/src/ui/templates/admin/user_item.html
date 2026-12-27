@@ -77,7 +77,7 @@
                     <div><small>Authentication: {{ mv.mapping.auth.label() }}</small></div>
                     <div><small>Sessions: {{ mv.session_count }}</small></div>
                 </div>
-                {% if uwm.is_protected_admin %}
+                {% if !mv.action_password_prompts.is_empty() %}
                 <button
                     type="button"
                     class="outline"
@@ -96,11 +96,11 @@
                               hx-post="/{{ ui_route }}/users/{{ uwm.user.id }}/mappings/{{ mv.mapping.id }}/delete"
                               hx-target="#user-{{ uwm.user.id }}"
                               hx-swap="outerHTML settle:300ms">
-                            <p><small>Confirm backend administrator password(s) before removing '{{ mv.server.name }}' from '{{ uwm.user.original_username }}'.</small></p>
-                            {% for pa in uwm.protected_admins %}
+                            <p><small>Confirm administrator password for '{{ mv.server.name }}' before removing it from '{{ uwm.user.original_username }}'.</small></p>
+                            {% for prompt in mv.action_password_prompts %}
                             <label>
-                                Admin password for '{{ pa.username }}' on {{ pa.server_name }}
-                                <input type="password" name="{{ pa.field_name }}" autocomplete="current-password" required>
+                                {{ prompt.label }}
+                                <input type="password" name="{{ prompt.field_name }}" autocomplete="current-password" required>
                             </label>
                             {% endfor %}
                         </form>
@@ -148,12 +148,12 @@
                         {% endfor %}
                     </div>
                     {% endif %}
-                    {% if uwm.is_protected_admin %}
+                    {% if !mv.action_password_prompts.is_empty() %}
                     <div class="grid" style="--pico-grid-gap:0.75rem; margin:0.5rem 0;">
-                        {% for pa in uwm.protected_admins %}
+                        {% for prompt in mv.action_password_prompts %}
                         <label style="margin:0;">
-                            <small>Admin password for '{{ pa.username }}' on {{ pa.server_name }}</small>
-                            <input type="password" name="{{ pa.field_name }}" autocomplete="current-password" required style="margin-bottom:0;">
+                            <small>{{ prompt.label }}</small>
+                            <input type="password" name="{{ prompt.field_name }}" autocomplete="current-password" required style="margin-bottom:0;">
                         </label>
                         {% endfor %}
                     </div>
