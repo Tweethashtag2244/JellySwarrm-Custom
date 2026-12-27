@@ -1,14 +1,14 @@
 //! Coordinate local-user creation and synchronization across configured Jellyfin backends.
-use std::sync::Arc;
-
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use crate::{
-    auth::service::UserAuthorizationService,
-    domain::security::{HashedPassword, MappingEncryptionKey, Password},
-    servers::storage::{Server, ServerStorageService},
+    auth::{
+        service::UserAuthorizationService,
+        temporary_login::{AdminLoginError, AdminLogins, TemporaryLogin},
+    },
+    domain::security::Password,
+    servers::Server,
 };
-use jellyfin_api::JellyfinClient;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SyncStatus {
@@ -28,17 +28,216 @@ pub(crate) struct ServerSyncResult {
     pub(crate) message: Option<String>,
 }
 
+/// The account's state on one server, or why it could not get there.
+type Outcome = Result<SyncStatus, (SyncStatus, String)>;
+
+fn failed(message: String) -> (SyncStatus, String) {
+    (SyncStatus::Failed, message)
+}
+
 impl ServerSyncResult {
-    fn new(server: &Server, status: SyncStatus, message: Option<String>) -> Self {
+    fn new(server: Server, username: &str, outcome: Outcome) -> Self {
+        let (status, message) = match outcome {
+            Ok(status) => (status, None),
+            Err((status, message)) => (status, Some(message)),
+        };
+        if status == SyncStatus::Failed {
+            error!(server = %server.name, message, "Could not update user {username}");
+        } else {
+            info!(server = %server.name, ?status, message, "Updated user {username}");
+        }
         Self {
-            server_name: server.name.clone(),
+            server_name: server.name,
             status,
             message,
         }
     }
+}
 
-    fn failed(server: &Server, message: impl Into<String>) -> Self {
-        Self::new(server, SyncStatus::Failed, Some(message.into()))
+/// Both operations sign in with the administrator saved for each server.
+impl AdminLogins {
+    /// Create missing users. Only map an existing account after verifying its password.
+    pub(crate) async fn sync_user_to_all_servers(
+        &self,
+        users: &UserAuthorizationService,
+        username: &str,
+        password: &Password,
+        user_id: &str,
+    ) -> Vec<ServerSyncResult> {
+        let mut results = Vec::new();
+        for server in self.all_servers().await {
+            let result = self
+                .sync_user_to_server(users, &server, username, password, user_id, true)
+                .await;
+            results.push(result);
+        }
+        results
+    }
+
+    /// Syncs or links a mapped account on a specific server, supporting per-server
+    /// usernames (e.g. merging `dave` on Server 1 and `Dav` on Server 2 under one local user).
+    pub(crate) async fn sync_user_to_server(
+        &self,
+        users: &UserAuthorizationService,
+        server: &Server,
+        mapped_username: &str,
+        password: &Password,
+        user_id: &str,
+        create_if_missing: bool,
+    ) -> ServerSyncResult {
+        let outcome = self
+            .ensure_account_for_server(server, mapped_username, password, create_if_missing)
+            .await;
+        let outcome = match outcome {
+            Ok((status, is_backend_admin)) => {
+                match users
+                    .add_server_mapping(user_id, server, mapped_username, password)
+                    .await
+                {
+                    Ok(mapping_id) => {
+                        if is_backend_admin {
+                            let _ = users.set_mapping_backend_admin(mapping_id, true).await;
+                        }
+                        Ok(status)
+                    }
+                    Err(error) => Err(failed(format!("Failed to save local mapping: {error}"))),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        ServerSyncResult::new(server.clone(), mapped_username, outcome)
+    }
+
+    pub(crate) async fn delete_user_from_all_servers(
+        &self,
+        username: &str,
+    ) -> Vec<ServerSyncResult> {
+        let mut results = Vec::new();
+        for server in self.all_servers().await {
+            let outcome = self.delete_account(&server, username).await;
+            results.push(ServerSyncResult::new(server, username, outcome));
+        }
+        results
+    }
+
+    async fn all_servers(&self) -> Vec<Server> {
+        self.servers.list_servers().await.unwrap_or_else(|error| {
+            error!("Failed to list servers for a federated user: {error}");
+            Vec::new()
+        })
+    }
+
+    async fn ensure_account_for_server(
+        &self,
+        server: &Server,
+        username: &str,
+        password: &Password,
+        create_if_missing: bool,
+    ) -> Result<(SyncStatus, bool), (SyncStatus, String)> {
+        if !create_if_missing {
+            let login =
+                TemporaryLogin::open(&self.transport, server, "validation", username, password)
+                    .await
+                    .map_err(|error| {
+                        failed(format!(
+                            "Credential validation failed for '{username}': {error}"
+                        ))
+                    })?;
+            let is_admin = login.is_administrator();
+            login.close().await;
+            let is_server_admin = self
+                .servers
+                .get_server_admin(server.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|a| username.trim().eq_ignore_ascii_case(a.username.trim()));
+            return Ok((SyncStatus::AlreadyExists, is_admin || is_server_admin));
+        }
+
+        let (admin, remote) = self.find_account(server, username).await?;
+        let outcome = if let Some(remote) = remote {
+            let transport = &self.transport;
+            match TemporaryLogin::open(transport, server, "validation", username, password).await {
+                Ok(login) => {
+                    let is_admin = login.is_administrator();
+                    login.close().await;
+                    Ok((
+                        SyncStatus::AlreadyExists,
+                        is_admin || remote.is_administrator || remote.is_server_admin,
+                    ))
+                }
+                Err(_) => Err((
+                    SyncStatus::ExistsWithDifferentPassword,
+                    "User exists with different password".into(),
+                )),
+            }
+        } else {
+            let password = Some(password.as_str()).filter(|password| !password.is_empty());
+            match admin.client.create_user(username, password).await {
+                Ok(_) => Ok((SyncStatus::Created, false)),
+                Err(error) => Err(failed(format!("Sync failed: {error}"))),
+            }
+        };
+        admin.close().await;
+        outcome
+    }
+
+    async fn delete_account(&self, server: &Server, username: &str) -> Outcome {
+        let (admin, remote) = self.find_account(server, username).await?;
+        let outcome = match remote {
+            None => Ok(SyncStatus::NotFound),
+            Some(remote) if remote.is_administrator || remote.is_server_admin => Err((
+                SyncStatus::Skipped,
+                "Protected backend administrator accounts cannot be deleted via Jellyswarrm".into(),
+            )),
+            Some(remote) => match admin.client.delete_user(&remote.id).await {
+                Ok(()) => Ok(SyncStatus::Deleted),
+                Err(error) => Err(failed(format!("Delete failed: {error}"))),
+            },
+        };
+        admin.close().await;
+        outcome
+    }
+
+    /// The administrator's login and the ID/role of the account with this name, in
+    /// any case. A missing account is not the same as a failed lookup.
+    async fn find_account(
+        &self,
+        server: &Server,
+        username: &str,
+    ) -> Result<(TemporaryLogin, Option<RemoteUserInfo>), (SyncStatus, String)> {
+        let admin = self.open(server, "federation").await;
+        let admin = admin.map_err(|error| match error {
+            AdminLoginError::NotConfigured => (SyncStatus::Skipped, error.to_string()),
+            error => failed(error.to_string()),
+        })?;
+        let server_admin_name = self
+            .servers
+            .get_server_admin(server.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|a| a.username);
+        match admin.client.get_users().await {
+            Ok(users) => {
+                let mut users = users.into_iter();
+                let account = users
+                    .find(|user| user.name.eq_ignore_ascii_case(username))
+                    .map(|user| RemoteUserInfo {
+                        id: user.id,
+                        is_administrator: user.policy.is_some_and(|p| p.is_administrator),
+                        is_server_admin: server_admin_name.as_deref().is_some_and(|admin_name| {
+                            username.trim().eq_ignore_ascii_case(admin_name.trim())
+                        }),
+                    });
+                Ok((admin, account))
+            }
+            Err(error) => {
+                admin.close().await;
+                Err(failed(format!("Failed to list users: {error}")))
+            }
+        }
     }
 }
 
@@ -48,376 +247,51 @@ struct RemoteUserInfo {
     is_server_admin: bool,
 }
 
-#[derive(Clone)]
-pub(crate) struct FederatedUserService {
-    server_storage: Arc<ServerStorageService>,
-    user_authorization: Arc<UserAuthorizationService>,
-    admin_key: MappingEncryptionKey,
-}
-
-impl FederatedUserService {
-    pub(crate) fn new(
-        server_storage: Arc<ServerStorageService>,
-        user_authorization: Arc<UserAuthorizationService>,
-        admin_key: MappingEncryptionKey,
-    ) -> Self {
-        Self {
-            server_storage,
-            user_authorization,
-            admin_key,
-        }
-    }
-
-    async fn servers_for(&self, operation: &str) -> Vec<Server> {
-        self.server_storage
-            .list_servers()
-            .await
-            .unwrap_or_else(|e| {
-                error!("Failed to list servers for {operation}: {e}");
-                Vec::new()
-            })
-    }
-
-    /// Both operations need the same admin session and case-insensitive lookup.
-    /// Keep a missing account distinct from a failed lookup.
-    async fn lookup_user(
-        &self,
-        server: &Server,
-        username: &str,
-    ) -> Result<(JellyfinClient, Option<RemoteUserInfo>), ServerSyncResult> {
-        let admin = self
-            .server_storage
-            .get_server_admin(server.id)
-            .await
-            .map_err(|e| {
-                ServerSyncResult::failed(server, format!("Failed to get admin creds: {e}"))
-            })?
-            .ok_or_else(|| {
-                ServerSyncResult::new(
-                    server,
-                    SyncStatus::Skipped,
-                    Some("No admin credentials".into()),
-                )
-            })?;
-        let password = self.admin_key.decrypt(&admin.password).map_err(|e| {
-            error!(
-                "Failed to decrypt admin password for server {}: {e}",
-                server.name
-            );
-            ServerSyncResult::failed(server, "Failed to decrypt admin password")
-        })?;
-        let info = crate::config::CLIENT_INFO.clone();
-        let client = JellyfinClient::new(server.url.as_str(), info).map_err(|e| {
-            error!("Failed to create jellyfin client: {e}");
-            ServerSyncResult::failed(server, format!("Client error: {e}"))
-        })?;
-        client
-            .authenticate_by_name(&admin.username, password.as_str())
-            .await
-            .map_err(|e| {
-                error!(
-                    "Failed to authenticate as admin on server {}: {e}",
-                    server.name
-                );
-                ServerSyncResult::failed(server, format!("Admin auth failed: {e}"))
-            })?;
-        let users = client.get_users().await.map_err(|e| {
-            error!("Failed to list users on server {}: {e}", server.name);
-            ServerSyncResult::failed(server, format!("Failed to list users: {e}"))
-        })?;
-        let remote = users
-            .into_iter()
-            .find(|user| user.name.eq_ignore_ascii_case(username))
-            .map(|user| RemoteUserInfo {
-                id: user.id,
-                is_administrator: user.policy.is_some_and(|p| p.is_administrator),
-                is_server_admin: username.trim().eq_ignore_ascii_case(admin.username.trim()),
-            });
-        Ok((client, remote))
-    }
-
-    /// Create missing users. Only map an existing account after verifying its password.
-    pub(crate) async fn sync_user_to_all_servers(
-        &self,
-        username: &str,
-        password: &Password,
-        user_id: &str,
-    ) -> Vec<ServerSyncResult> {
-        let servers = self.servers_for("sync").await;
-        let mapping_key = HashedPassword::from(password);
-        let mut results = Vec::with_capacity(servers.len());
-        for server in servers {
-            results.push(
-                self.sync_user_to_server_with_keys(
-                    &server,
-                    username,
-                    password,
-                    user_id,
-                    true,
-                    &mapping_key,
-                )
-                .await,
-            );
-        }
-        results
-    }
-
-    /// Syncs or links a mapped account on a specific server, supporting per-server
-    /// usernames (e.g. merging `dave` on Server 1 and `Dav` on Server 2 under one local user).
-    pub(crate) async fn sync_user_to_server(
-        &self,
-        server: &Server,
-        mapped_username: &str,
-        password: &Password,
-        user_id: &str,
-        create_if_missing: bool,
-    ) -> ServerSyncResult {
-        let mapping_key = HashedPassword::from(password);
-        self.sync_user_to_server_with_keys(
-            server,
-            mapped_username,
-            password,
-            user_id,
-            create_if_missing,
-            &mapping_key,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn sync_user_to_server_with_keys(
-        &self,
-        server: &Server,
-        mapped_username: &str,
-        password: &Password,
-        user_id: &str,
-        create_if_missing: bool,
-        mapping_key: &HashedPassword,
-    ) -> ServerSyncResult {
-        let (status, is_backend_admin) = if create_if_missing {
-            let (client, remote) = match self.lookup_user(server, mapped_username).await {
-                Ok(found) => found,
-                Err(result) => {
-                    if matches!(result.status, SyncStatus::Skipped) {
-                        warn!(
-                            "Skipping sync for server {}: No admin credentials configured",
-                            server.name
-                        );
-                    }
-                    return result;
-                }
-            };
-            if let Some(remote) = remote {
-                let id = remote.id;
-                let Ok(user_client) =
-                    JellyfinClient::new(server.url.as_str(), crate::config::CLIENT_INFO.clone())
-                else {
-                    let _ = client.logout().await;
-                    return ServerSyncResult::failed(server, "Failed to build Jellyfin client");
-                };
-                let (status, auth_is_admin) = match user_client
-                    .authenticate_by_name(mapped_username, password.as_str())
-                    .await
-                {
-                    Ok(auth_user) => {
-                        let _ = user_client.logout().await;
-                        (
-                            SyncStatus::AlreadyExists,
-                            auth_user.policy.is_some_and(|p| p.is_administrator),
-                        )
-                    }
-                    Err(_) => (SyncStatus::ExistsWithDifferentPassword, false),
-                };
-                let _ = client.logout().await;
-                info!(
-                    "Synced user {mapped_username} to server {} (Remote ID: {id}, Status: {status:?})",
-                    server.name
-                );
-                if matches!(status, SyncStatus::ExistsWithDifferentPassword) {
-                    return ServerSyncResult::new(
-                        server,
-                        status,
-                        Some("User exists with different password".into()),
-                    );
-                }
-                (
-                    status,
-                    auth_is_admin || remote.is_administrator || remote.is_server_admin,
-                )
-            } else {
-                let raw_password = password.as_str();
-                let res = client
-                    .create_user(
-                        mapped_username,
-                        (!raw_password.is_empty()).then_some(raw_password),
-                    )
-                    .await;
-                let _ = client.logout().await;
-                match res {
-                    Ok(user) => {
-                        info!(
-                            "Synced user {mapped_username} to server {} (Remote ID: {}, Status: Created)",
-                            server.name, user.id
-                        );
-                        (SyncStatus::Created, false)
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to sync user {mapped_username} to server {}: {e}",
-                            server.name
-                        );
-                        return ServerSyncResult::failed(server, format!("Sync failed: {e}"));
-                    }
-                }
-            }
-        } else {
-            let Ok(user_client) =
-                JellyfinClient::new(server.url.as_str(), crate::config::CLIENT_INFO.clone())
-            else {
-                return ServerSyncResult::failed(server, "Failed to build Jellyfin client");
-            };
-            let auth_user = match user_client
-                .authenticate_by_name(mapped_username, password.as_str())
-                .await
-            {
-                Ok(auth_user) => {
-                    let _ = user_client.logout().await;
-                    auth_user
-                }
-                Err(e) => {
-                    return ServerSyncResult::failed(
-                        server,
-                        format!("Credential validation failed for '{mapped_username}': {e}"),
-                    );
-                }
-            };
-            let is_server_admin = self
-                .server_storage
-                .get_server_admin(server.id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|a| {
-                    mapped_username
-                        .trim()
-                        .eq_ignore_ascii_case(a.username.trim())
-                });
-            (
-                SyncStatus::AlreadyExists,
-                auth_user.policy.is_some_and(|p| p.is_administrator) || is_server_admin,
-            )
-        };
-
-        match self
-            .user_authorization
-            .add_server_mapping(
-                user_id,
-                server,
-                mapped_username,
-                password,
-                Some(mapping_key),
-            )
-            .await
-        {
-            Ok(mapping_id) => {
-                if is_backend_admin {
-                    let _ = self
-                        .user_authorization
-                        .set_mapping_backend_admin(mapping_id, true)
-                        .await;
-                }
-                ServerSyncResult::new(server, status, None)
-            }
-            Err(e) => {
-                error!(
-                    "Failed to create local mapping for synced user on server {}: {e}",
-                    server.name
-                );
-                ServerSyncResult::failed(server, format!("Failed to save local mapping: {e}"))
-            }
-        }
-    }
-
-    pub(crate) async fn delete_user_from_all_servers(
-        &self,
-        username: &str,
-    ) -> Vec<ServerSyncResult> {
-        let servers = self.servers_for("delete").await;
-        let mut results = Vec::with_capacity(servers.len());
-        for server in servers {
-            let result = match self.lookup_user(&server, username).await {
-                Err(result) => result,
-                Ok((client, None)) => {
-                    let _ = client.logout().await;
-                    ServerSyncResult::new(&server, SyncStatus::NotFound, None)
-                }
-                Ok((client, Some(remote))) if remote.is_administrator || remote.is_server_admin => {
-                    let _ = client.logout().await;
-                    warn!(
-                        "Refused federated deletion of backend administrator '{username}' on server {}",
-                        server.name
-                    );
-                    ServerSyncResult::new(
-                        &server,
-                        SyncStatus::Skipped,
-                        Some("Protected backend administrator accounts cannot be deleted via Jellyswarrm".into()),
-                    )
-                }
-                Ok((client, Some(remote))) => {
-                    let res = match client.delete_user(&remote.id).await {
-                        Ok(()) => {
-                            info!(
-                                "Deleted user {username} from server {} (Deleted: true)",
-                                server.name
-                            );
-                            ServerSyncResult::new(&server, SyncStatus::Deleted, None)
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to delete user {username} from server {}: {e}",
-                                server.name
-                            );
-                            ServerSyncResult::failed(&server, format!("Delete failed: {e}"))
-                        }
-                    };
-                    let _ = client.logout().await;
-                    res
-                }
-            };
-            results.push(result);
-        }
-        results
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{config::MediaStreamingMode, persistence::MIGRATOR};
+    use std::sync::Arc;
+
     use serde_json::json;
     use wiremock::{
         matchers::{body_partial_json, method, path},
         Mock, MockServer, ResponseTemplate,
     };
 
+    use crate::{
+        config::{AppConfig, MediaStreamingMode},
+        persistence::MIGRATOR,
+        servers::ServerStorageService,
+    };
+
+    use super::*;
+
     #[tokio::test]
     async fn federation_maps_only_created_or_verified_users_and_deletes_by_remote_id() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
         let storage = Arc::new(ServerStorageService::new(pool.clone()));
-        let users = Arc::new(UserAuthorizationService::new(pool));
-        let admin_key = MappingEncryptionKey::for_server_admins(&[7u8; 64]).unwrap();
+        let users = UserAuthorizationService::new(pool);
+        let credentials = AppConfig::default().startup_config().credentials;
         let backend = MockServer::start().await;
         let server = storage
             .add_server("media", &backend.uri(), 1, MediaStreamingMode::Proxy)
             .await
             .unwrap();
-        let password = admin_key.encrypt(&"secret".into()).unwrap();
+        let admin_password = credentials.password();
+        let session_key = [7u8; 64];
+        let admins = AdminLogins::new(
+            storage.clone(),
+            &session_key,
+            &admin_password,
+            reqwest::Client::new(),
+        );
+        let password = AdminLogins::key(&session_key)
+            .encrypt(&"secret".into())
+            .unwrap();
         storage
             .add_server_admin(server, "admin", &password)
             .await
             .unwrap();
-        let service = FederatedUserService::new(storage, users.clone(), admin_key);
         for name in ["admin", "existing"] {
             Mock::given(path("/Users/AuthenticateByName"))
                 .and(body_partial_json(json!({"Username":name})))
@@ -456,13 +330,13 @@ mod tests {
             ("mismatch", SyncStatus::ExistsWithDifferentPassword, false),
         ] {
             let user = users.create_user(name, &password).await.unwrap();
-            let results = service
-                .sync_user_to_all_servers(name, &password, &user.id)
+            let results = admins
+                .sync_user_to_all_servers(&users, name, &password, &user.id)
                 .await;
             assert_eq!(results[0].status, expected);
             assert_eq!(
                 users
-                    .get_server_mapping_by_server_id(&user.id, server)
+                    .get_server_mapping(&user.id, server)
                     .await
                     .unwrap()
                     .is_some(),
@@ -470,11 +344,11 @@ mod tests {
             );
         }
         assert_eq!(
-            service.delete_user_from_all_servers("existing").await[0].status,
+            admins.delete_user_from_all_servers("existing").await[0].status,
             SyncStatus::Deleted
         );
         assert_eq!(
-            service.delete_user_from_all_servers("absent").await[0].status,
+            admins.delete_user_from_all_servers("absent").await[0].status,
             SyncStatus::NotFound
         );
     }
@@ -483,20 +357,27 @@ mod tests {
     async fn federated_delete_refuses_to_delete_backend_administrator() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
-        let storage = Arc::new(ServerStorageService::new(pool.clone()));
-        let users = Arc::new(UserAuthorizationService::new(pool));
-        let admin_key = MappingEncryptionKey::for_server_admins(&[7u8; 64]).unwrap();
+        let storage = Arc::new(ServerStorageService::new(pool));
+        let credentials = AppConfig::default().startup_config().credentials;
         let backend = MockServer::start().await;
         let server = storage
             .add_server("media", &backend.uri(), 1, MediaStreamingMode::Proxy)
             .await
             .unwrap();
-        let password = admin_key.encrypt(&"secret".into()).unwrap();
+        let session_key = [7u8; 64];
+        let password = AdminLogins::key(&session_key)
+            .encrypt(&"secret".into())
+            .unwrap();
         storage
             .add_server_admin(server, "admin", &password)
             .await
             .unwrap();
-        let service = FederatedUserService::new(storage, users, admin_key);
+        let admins = AdminLogins::new(
+            storage,
+            &session_key,
+            &credentials.password(),
+            reqwest::Client::new(),
+        );
 
         Mock::given(path("/Users/AuthenticateByName"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -525,9 +406,9 @@ mod tests {
             .mount(&backend)
             .await;
 
-        let admin_res = service.delete_user_from_all_servers("ajprox").await;
+        let admin_res = admins.delete_user_from_all_servers("ajprox").await;
         assert_eq!(admin_res[0].status, SyncStatus::Skipped);
-        let reg_res = service.delete_user_from_all_servers("regular").await;
+        let reg_res = admins.delete_user_from_all_servers("regular").await;
         assert_eq!(reg_res[0].status, SyncStatus::Deleted);
         backend.verify().await;
     }

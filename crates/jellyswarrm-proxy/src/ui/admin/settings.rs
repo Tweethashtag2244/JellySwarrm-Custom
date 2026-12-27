@@ -12,8 +12,24 @@ use tracing::error;
 use crate::{
     config::service::{ConfigurationError, SettingsUpdate},
     domain::security::Password,
-    http::state::SettingsState,
+    ui::{state::ManagementState, UiError, UiResult},
 };
+
+#[derive(Deserialize)]
+pub(crate) struct SaveSettingsForm {
+    pub(crate) public_address: String,
+    pub(crate) server_name: String,
+    #[serde(default)]
+    pub(crate) include_server_name_in_media: bool,
+    #[serde(default)]
+    pub(crate) auto_create_users_on_login: bool,
+    #[serde(default)]
+    pub(crate) deduplicate_media: bool,
+    #[serde(default)]
+    pub(crate) prefer_best_version: bool,
+    #[serde(default)]
+    pub(crate) admin_password: String,
+}
 
 #[derive(Template)]
 #[template(path = "admin/settings.html")]
@@ -34,19 +50,19 @@ pub(crate) struct SettingsFormTemplate {
     pub(crate) ui_route: String,
 }
 
-pub(crate) async fn settings_page(State(state): State<SettingsState>) -> impl IntoResponse {
+pub(crate) async fn settings_page(State(state): State<ManagementState>) -> impl IntoResponse {
     let template = SettingsPageTemplate {
         ui_route: state.paths.ui_route(),
     };
     crate::ui::render(template)
 }
 
-pub(crate) async fn settings_form(State(state): State<SettingsState>) -> impl IntoResponse {
-    let cfg = state.settings.read().await;
+pub(crate) async fn settings_form(State(state): State<ManagementState>) -> impl IntoResponse {
+    let cfg = state.config.read().await;
     let form = SettingsFormTemplate {
-        server_id: cfg.server_id.clone(),
-        public_address: cfg.public_address.clone(),
-        server_name: cfg.server_name.clone(),
+        server_id: cfg.server_id,
+        public_address: cfg.public_address,
+        server_name: cfg.server_name,
         include_server_name_in_media: cfg.include_server_name_in_media,
         auto_create_users_on_login: cfg.auto_create_users_on_login,
         deduplicate_media: cfg.deduplicate_media,
@@ -56,26 +72,9 @@ pub(crate) async fn settings_form(State(state): State<SettingsState>) -> impl In
     crate::ui::render(form)
 }
 
-#[derive(Deserialize)]
-pub(crate) struct SaveForm {
-    pub(crate) public_address: String,
-    pub(crate) server_name: String,
-    // When the checkbox is unchecked the field is absent; default to false.
-    #[serde(default)]
-    pub(crate) include_server_name_in_media: bool,
-    #[serde(default)]
-    pub(crate) auto_create_users_on_login: bool,
-    #[serde(default)]
-    pub(crate) deduplicate_media: bool,
-    #[serde(default)]
-    pub(crate) prefer_best_version: bool,
-    #[serde(default)]
-    pub(crate) admin_password: String,
-}
-
 pub(crate) async fn save_settings(
-    State(state): State<SettingsState>,
-    Form(form): Form<SaveForm>,
+    State(state): State<ManagementState>,
+    Form(form): Form<SaveSettingsForm>,
 ) -> Response {
     if form.admin_password.is_empty()
         || !state
@@ -108,18 +107,15 @@ pub(crate) async fn save_settings(
         return response;
     }
 
-    let save_result = state
-        .configuration
-        .save(SettingsUpdate {
-            public_address: form.public_address,
-            server_name: form.server_name,
-            include_server_name_in_media: form.include_server_name_in_media,
-            auto_create_users_on_login: form.auto_create_users_on_login,
-            deduplicate_media: form.deduplicate_media,
-            prefer_best_version: form.prefer_best_version,
-        })
-        .await;
-    if let Err(error) = save_result {
+    let update = SettingsUpdate {
+        public_address: form.public_address,
+        server_name: form.server_name,
+        include_server_name_in_media: form.include_server_name_in_media,
+        auto_create_users_on_login: form.auto_create_users_on_login,
+        deduplicate_media: form.deduplicate_media,
+        prefer_best_version: form.prefer_best_version,
+    };
+    if let Err(error) = state.configuration.save(update).await {
         if matches!(error, ConfigurationError::MissingFields) {
             return Html("<div id=\"settings-messages\" class=\"alert alert-error\">All fields required</div>").into_response();
         }
@@ -134,22 +130,20 @@ pub(crate) async fn save_settings(
     settings_form(State(state)).await.into_response()
 }
 
-pub(crate) async fn reload_config(State(state): State<SettingsState>) -> impl IntoResponse {
+pub(crate) async fn reload_config(State(state): State<ManagementState>) -> UiResult {
     match state.configuration.reload().await {
-        Ok(()) => Html("<div class=\"alert\">Configuration reloaded</div>").into_response(),
-        Err(ConfigurationError::SessionKeyChanged) => {
-            (StatusCode::CONFLICT, Html("<div class=\"alert alert-error\">session_key cannot be changed while running</div>")).into_response()
-        }
-        Err(ConfigurationError::StartupChanged) => {
-            (StatusCode::CONFLICT, Html("<div class=\"alert alert-error\">Startup settings changed; restart the application to apply them. The previous configuration is still active.</div>")).into_response()
-        }
+        Ok(()) => Ok(Html("<div class=\"alert\">Configuration reloaded</div>").into_response()),
+        Err(ConfigurationError::SessionKeyChanged) => Err(UiError::new(
+            StatusCode::CONFLICT,
+            "session_key cannot be changed while running",
+        )),
+        Err(ConfigurationError::StartupChanged) => Err(UiError::new(
+            StatusCode::CONFLICT,
+            "Startup settings changed; restart the application to apply them. The previous configuration is still active.",
+        )),
         Err(error) => {
             error!("Failed to reload config: {error}");
-            (
-                StatusCode::BAD_REQUEST,
-                Html("<div class=\"alert alert-error\">Invalid configuration</div>"),
-            )
-                .into_response()
+            Err(UiError::invalid("Invalid configuration"))
         }
     }
 }
@@ -208,13 +202,13 @@ mod tests {
 
     #[test]
     fn unchecked_best_version_switch_saves_as_disabled() {
-        let form: SaveForm = serde_json::from_value(serde_json::json!({
+        let form: SettingsUpdate = serde_json::from_value(serde_json::json!({
             "public_address": "https://proxy",
             "server_name": "Swarm"
         }))
         .unwrap();
         assert!(!form.prefer_best_version);
-        let form: SaveForm = serde_json::from_value(serde_json::json!({
+        let form: SettingsUpdate = serde_json::from_value(serde_json::json!({
             "public_address": "https://proxy",
             "server_name": "Swarm",
             "prefer_best_version": true
@@ -235,19 +229,20 @@ mod tests {
             password: Password::from(hashed),
             ..Default::default()
         };
-        let credentials = cfg.admin_credentials();
-        let startup = cfg.startup_config();
-        let shared = std::sync::Arc::new(tokio::sync::RwLock::new(cfg));
-        let state = SettingsState {
-            settings: crate::config::SettingsView::new(shared.clone()),
-            configuration: crate::config::service::ConfigurationService::new(shared.clone(), paths),
-            paths: crate::http::state::AdapterPaths::new(&startup),
-            credentials,
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::persistence::MIGRATOR.run(&pool).await.unwrap();
+        let fixture = crate::test_support::adapters::AdapterFixture::new(pool, cfg).await;
+        let state = ManagementState {
+            configuration: crate::config::service::ConfigurationService::new(
+                fixture.config.clone(),
+                paths,
+            ),
+            ..fixture.management.clone()
         };
 
         let rejected = save_settings(
             State(state.clone()),
-            Form(SaveForm {
+            Form(SaveSettingsForm {
                 public_address: "https://evil".into(),
                 server_name: "Hacked".into(),
                 include_server_name_in_media: true,
@@ -259,11 +254,11 @@ mod tests {
         )
         .await;
         assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
-        assert_eq!(shared.read().await.server_name, "Jellyswarrm Proxy");
+        assert_eq!(fixture.config.read().await.server_name, "Jellyswarrm Proxy");
 
         let ok = save_settings(
             State(state),
-            Form(SaveForm {
+            Form(SaveSettingsForm {
                 public_address: "https://good".into(),
                 server_name: "Verified Swarm".into(),
                 include_server_name_in_media: true,
@@ -275,6 +270,6 @@ mod tests {
         )
         .await;
         assert_eq!(ok.status(), StatusCode::OK);
-        assert_eq!(shared.read().await.server_name, "Verified Swarm");
+        assert_eq!(fixture.config.read().await.server_name, "Verified Swarm");
     }
 }

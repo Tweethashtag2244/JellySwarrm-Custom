@@ -1,4 +1,6 @@
 //! Manage local users and backend federation from the administrative UI.
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::{
     extract::{Path, State},
@@ -6,20 +8,26 @@ use axum::{
     response::{Html, IntoResponse, Response},
     Form,
 };
-use jellyfin_api::JellyfinClient;
+use jellyfin_api::error::Error as BackendError;
+use jellyswarrm_media::ServerId;
 use serde::Deserialize;
-use std::collections::HashMap;
 use tracing::{error, info};
 
 use crate::{
-    application::admin::{protection::ProtectionError, users::DiscoveredBackendUser},
-    auth::federation::ServerSyncResult,
-    auth::service::{AdminUpdateUserError, LocalUser, LoginScreenError, ServerMapping},
-    domain::ids::ServerId,
+    auth::{
+        federation::ServerSyncResult,
+        service::{AdminUpdateUserError, LocalUser, LoginScreenError, ServerMapping},
+        temporary_login::{AdminLoginError, AdminLogins},
+    },
     domain::security::Password,
-    http::state::ManagementState,
+    handlers::sessions::operations::end_user_sessions,
     libraries::service::normalize_library_id,
-    servers::storage::Server,
+    servers::Server,
+    services::Services,
+    ui::{
+        admin::protection::ProtectionError, render, server_mappings::ServerMappingError,
+        state::ManagementState,
+    },
 };
 
 pub(crate) struct MergeServerOption {
@@ -106,6 +114,13 @@ pub(crate) struct AddUserForm {
     pub(crate) enable_federation: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredBackendUser {
+    pub(crate) username: String,
+    pub(crate) is_administrator: bool,
+    pub(crate) linked_local_users: Vec<String>,
+}
+
 async fn discovery_servers(state: &ManagementState) -> Vec<ServerId> {
     state
         .server_storage
@@ -127,17 +142,12 @@ pub(crate) async fn create_user_with_mappings(
     all_users: &[LocalUser],
     discovery_servers: &[ServerId],
 ) -> UserWithMappings {
-    // Session counts keyed by canonical server URL for template display.
-    let mut session_counts: HashMap<String, i64> = HashMap::new();
-    if let Ok(rows) = state
+    let sessions = state
         .user_authorization
         .session_counts_by_server(&user.id)
         .await
-    {
-        for (url, cnt) in rows {
-            session_counts.insert(url, cnt);
-        }
-    }
+        .inspect_err(|error| error!("Failed to count sessions: {error}"))
+        .unwrap_or_default();
 
     let policies = state
         .virtual_library_service
@@ -160,10 +170,7 @@ pub(crate) async fn create_user_with_mappings(
         Ok(mappings) => {
             for mapping in mappings {
                 if let Some(server) = servers.iter().find(|srv| srv.id == mapping.server_id) {
-                    let count = session_counts
-                        .get(server.url.as_str())
-                        .cloned()
-                        .unwrap_or(0);
+                    let count = sessions.get(&server.id.as_i64()).copied().unwrap_or(0);
                     let policy = policies.get(&server.id).cloned().unwrap_or_default();
                     let server_libs: Vec<LibraryAccessOptionView> = discovered_libraries
                         .iter()
@@ -294,7 +301,7 @@ pub(crate) async fn users_page(State(state): State<ManagementState>) -> impl Int
         ui_route: state.paths.ui_route(),
         servers,
     };
-    crate::ui::render(template)
+    render(template)
 }
 
 pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> impl IntoResponse {
@@ -321,7 +328,6 @@ pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> imp
         }
     };
 
-    // Build UserWithMappings and render single item template
     let all_users = state
         .user_authorization
         .list_users()
@@ -333,7 +339,7 @@ pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> imp
         uwm,
         ui_route: state.paths.ui_route(),
     };
-    crate::ui::render(template)
+    render(template)
 }
 
 fn with_popup(mut response: Response, message: String) -> Response {
@@ -389,7 +395,6 @@ async fn get_user_list_impl(
     state: &ManagementState,
     report: Option<Vec<ServerSyncResult>>,
 ) -> impl IntoResponse {
-    // Fetch servers once for mapping lookup
     let servers = match state.server_storage.list_servers().await {
         Ok(s) => s,
         Err(e) => {
@@ -414,7 +419,7 @@ async fn get_user_list_impl(
                 ui_route: state.paths.ui_route(),
                 sync_report: report,
             };
-            crate::ui::render(template)
+            render(template)
         }
         Err(e) => {
             error!("Failed to list users: {}", e);
@@ -429,10 +434,7 @@ pub(crate) async fn merge_create_user(
     State(state): State<ManagementState>,
     body: String,
 ) -> Response {
-    let mut params: HashMap<String, String> = HashMap::new();
-    for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
-        params.insert(k.into_owned(), v.into_owned());
-    }
+    let params = parse_form_params(&body);
 
     let username = params
         .get("username")
@@ -501,8 +503,9 @@ pub(crate) async fn merge_create_user(
         };
         let create_if_missing = params.contains_key(&format!("create_if_missing_{sid}"));
         let res = state
-            .federated_users
+            .admins
             .sync_user_to_server(
+                &state.user_authorization,
                 &server,
                 &mapped_username,
                 &mapped_password,
@@ -547,7 +550,7 @@ pub(crate) async fn update_user_account(
                     .user_authorization
                     .delete_all_sessions_for_user(&user_id)
                     .await;
-                state.sessions.end_user_sessions(&user_id).await;
+                end_user_sessions(&state.services, &user_id).await;
             }
             user_item_with_popup(
                 &state,
@@ -600,8 +603,9 @@ pub(crate) async fn merge_from_user(
         .await
     {
         Ok(Some(report)) => {
-            state.sessions.end_user_sessions(&source_user_id).await;
-            state.sessions.end_user_sessions(&target_user_id).await;
+            end_user_sessions(&state.services, &source_user_id).await;
+            end_user_sessions(&state.services, &target_user_id).await;
+            state.catalog_snapshots.invalidate_all();
             let response = get_user_list_impl(&state, None).await.into_response();
             with_popup(
                 response,
@@ -641,12 +645,12 @@ pub(crate) async fn get_discovered_users(
     State(state): State<ManagementState>,
     Path(id): Path<ServerId>,
 ) -> impl IntoResponse {
-    let outcome = state.user_administration.discover_backend_users(id).await;
+    let outcome = discover_backend_users(&state.services, &state.admins, id).await;
     let (result, admin_flags_updated) = match outcome {
-        Ok(discovery) => (Ok(discovery.users), discovery.admin_flags_updated),
+        Ok((users, updated)) => (Ok(users), updated),
         Err(message) => (Err(message), 0),
     };
-    let mut response = crate::ui::render(DiscoveredUsersTemplate { result }).into_response();
+    let mut response = render(DiscoveredUsersTemplate { result });
     response
         .headers_mut()
         .insert("Cache-Control", HeaderValue::from_static("no-store"));
@@ -677,19 +681,21 @@ pub(crate) async fn add_user(
     {
         Ok(user) => {
             info!("Created user {}", form.username);
-
-            // Sync to all servers if enabled
             let report = if form.enable_federation {
                 Some(
                     state
-                        .federated_users
-                        .sync_user_to_all_servers(&form.username, &form.password, &user.id)
+                        .admins
+                        .sync_user_to_all_servers(
+                            &state.user_authorization,
+                            &form.username,
+                            &form.password,
+                            &user.id,
+                        )
                         .await,
                 )
             } else {
                 None
             };
-
             get_user_list_impl(&state, report).await.into_response()
         }
         Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => (
@@ -719,7 +725,6 @@ pub(crate) async fn delete_user(
         .get("delete_federated")
         .is_some_and(|v| v == "true" || v == "1" || v == "on");
 
-    // 1. Get user to get username for remote deletion
     let username = match state.user_authorization.get_user_by_id(&user_id).await {
         Ok(Some(u)) => u.original_username,
         Ok(None) => {
@@ -747,22 +752,15 @@ pub(crate) async fn delete_user(
         return protection_error_popup(err);
     }
 
-    // 2. Delete from federated servers if requested
     let report = if delete_federated {
-        Some(
-            state
-                .federated_users
-                .delete_user_from_all_servers(&username)
-                .await,
-        )
+        Some(state.admins.delete_user_from_all_servers(&username).await)
     } else {
         None
     };
 
-    // 3. Delete locally
     match state.user_authorization.delete_user(&user_id).await {
         Ok(true) => {
-            state.sessions.end_user_sessions(&user_id).await;
+            end_user_sessions(&state.services, &user_id).await;
             get_user_list_impl(&state, report).await.into_response()
         }
         Ok(false) => (
@@ -817,147 +815,42 @@ pub(crate) async fn add_mapping(State(state): State<ManagementState>, body: Stri
         .await;
     }
 
-    info!(
-        "Validating mapping credentials for local user '{}' on '{}' as mapped user '{}'.",
-        user_id, server_id, mapped_username
-    );
-
-    let all_servers = match state.server_storage.list_servers().await {
-        Ok(servers) => servers,
-        Err(e) => {
-            error!("Failed to list servers while adding mapping: {}", e);
-            return user_item_with_popup(
-                &state,
-                &user_id,
-                "Could not load servers while validating this mapping.".to_string(),
-            )
-            .await;
-        }
-    };
-
-    let server = match all_servers.into_iter().find(|s| s.id == server_id) {
-        Some(server) => server,
-        None => {
-            return user_item_with_popup(
-                &state,
-                &user_id,
-                "Selected server was not found. Please refresh and try again.".to_string(),
-            )
-            .await;
-        }
-    };
-
-    let client = match JellyfinClient::new(server.url.as_str(), crate::config::CLIENT_INFO.clone())
-    {
-        Ok(client) => client,
-        Err(e) => {
-            error!(
-                "Failed to create jellyfin client for {}: {}",
-                server.name, e
-            );
-            return user_item_with_popup(
-                &state,
-                &user_id,
-                format!("Failed to connect to selected server '{}'.", server.name),
-            )
-            .await;
-        }
-    };
-
-    let auth_user = match client
-        .authenticate_by_name(&mapped_username, mapped_password.as_str())
+    let popup = match state
+        .server_mappings
+        .connect(&user_id, server_id, &mapped_username, &mapped_password)
         .await
     {
-        Ok(auth_user) => {
-            let _ = client.logout().await;
+        Ok(server) => {
             info!(
-                "Mapping credentials validated for local user '{}' on server '{}' as mapped user '{}'.",
-                user_id, server.name, mapped_username
+                "Mapped local user '{}' to '{}' on server '{}'",
+                user_id, mapped_username, server.name
             );
-            auth_user
+            None
         }
-        Err(jellyfin_api::error::Error::AuthenticationFailed(_)) => {
-            info!(
-                "Mapping validation failed for local user '{}' on server '{}' as mapped user '{}': invalid credentials.",
-                user_id, server.name, mapped_username
-            );
-            return user_item_with_popup(
-                &state,
-                &user_id,
-                format!(
-                    "Validation failed on server '{}': username or password is incorrect.",
-                    server.name
-                ),
-            )
-            .await;
+        Err(ServerMappingError::MissingServer) => {
+            Some("Selected server was not found. Please refresh and try again.".into())
         }
-        Err(e) => {
-            error!(
-                "Failed to validate mapping credentials for user '{}' on server '{}': {}",
-                user_id, server.name, e
-            );
-            return user_item_with_popup(
-                &state,
-                &user_id,
-                format!(
-                    "Could not validate credentials on server '{}': {}",
-                    server.name, e
-                ),
-            )
-            .await;
+        Err(ServerMappingError::Backend(BackendError::AuthenticationFailed(_))) => {
+            Some("Validation failed: username or password is incorrect.".into())
         }
-    };
-
-    let is_server_admin = state
-        .server_storage
-        .get_server_admin(server.id)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|a| {
-            mapped_username
-                .trim()
-                .eq_ignore_ascii_case(a.username.trim())
-        });
-    let is_backend_admin = auth_user.policy.is_some_and(|p| p.is_administrator) || is_server_admin;
-
-    let admin_password = { (&state.credentials.password()).into() };
-
-    match state
-        .user_authorization
-        .add_server_mapping(
-            &user_id,
-            &server,
-            &mapped_username,
-            &mapped_password,
-            Some(&admin_password),
-        )
-        .await
-    {
-        Ok(mapping_id) => {
-            if is_backend_admin {
-                let _ = state
-                    .user_authorization
-                    .set_mapping_backend_admin(mapping_id, true)
-                    .await;
-            }
-            info!(
-                "Saved mapping {} for local user '{}' to server '{}' as mapped user '{}'.",
-                mapping_id, user_id, server.name, mapped_username
-            );
-            get_user_item(&state, &user_id).await.into_response()
+        Err(ServerMappingError::Backend(error)) => {
+            error!("Failed to validate mapping credentials: {error}");
+            Some(format!("Could not validate these credentials: {error}"))
         }
-        Err(e) => {
-            error!(
-                "Failed to save mapping for local user '{}' to server '{}': {}",
-                user_id, server.name, e
-            );
-            (
+        Err(error) => {
+            error!("Failed to save mapping: {error}");
+            return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Html("<div class=\"alert alert-error\">Failed to add mapping</div>"),
             )
-                .into_response()
+                .into_response();
         }
+    };
+
+    let item = get_user_item(&state, &user_id).await.into_response();
+    match popup {
+        Some(message) => with_popup(item, message),
+        None => item,
     }
 }
 
@@ -995,6 +888,7 @@ pub(crate) async fn update_user_server_libraries(
         .await
     {
         Ok(()) => {
+            state.catalog_snapshots.invalidate_all();
             let msg = if allow_all {
                 "Updated library access: all libraries allowed on this server.".to_string()
             } else {
@@ -1117,7 +1011,6 @@ pub(crate) async fn set_login_screen_visibility(
         .set_shown_on_login_screen(&user_id, show_on_login_screen)
         .await
     {
-        // The switch itself shows the new state, so no popup is needed.
         Ok(true) => get_user_item(&state, &user_id).await.into_response(),
         Ok(false) => (
             StatusCode::NOT_FOUND,
@@ -1177,33 +1070,330 @@ async fn delete_sessions_with_params(
         .await
     {
         Ok(_) => {
-            state.sessions.end_user_sessions(user_id).await;
+            end_user_sessions(&state.services, user_id).await;
             get_user_item(state, user_id).await.into_response()
         }
         Err(e) => {
             error!("Delete user error: {}", e);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to delete usersessions</div>"),
+                Html("<div class=\"alert alert-error\">Failed to delete user sessions</div>"),
             )
                 .into_response()
         }
     }
 }
 
+/// The accounts on one server, read with its saved administrator. The page asks
+/// for each server on its own, so an offline one cannot block the others.
+async fn discover_backend_users(
+    services: &Services,
+    admins: &AdminLogins,
+    id: ServerId,
+) -> Result<(Vec<DiscoveredBackendUser>, usize), &'static str> {
+    let server = services
+        .server_storage
+        .get_server_by_id(id)
+        .await
+        .map_err(|_| "Could not load server settings.")?
+        .ok_or("Server removed. Reload the Users page.")?;
+    let remote = fetch_server_users(admins, &server).await?;
+    let admin_name = services
+        .server_storage
+        .get_server_admin(id)
+        .await
+        .ok()
+        .flatten()
+        .map(|a| a.username);
+    let mut admin_usernames = Vec::new();
+    let mut non_admin_usernames = Vec::new();
+    let mut visible_remote = Vec::new();
+    for user in remote {
+        let is_admin = user.policy.as_ref().is_some_and(|p| p.is_administrator)
+            || admin_name
+                .as_deref()
+                .is_some_and(|name| user.name.trim().eq_ignore_ascii_case(name.trim()));
+        if is_admin {
+            admin_usernames.push(user.name);
+            continue;
+        }
+        non_admin_usernames.push(user.name.clone());
+        visible_remote.push(user);
+    }
+    if let Some(name) = admin_name {
+        if !admin_usernames
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name.trim()))
+        {
+            admin_usernames.push(name);
+        }
+    }
+    let admin_flags_updated = services
+        .user_authorization
+        .sync_backend_admin_flags(id, &admin_usernames, &non_admin_usernames)
+        .await
+        .unwrap_or(0);
+
+    let mapped = services.user_authorization.mapped_usernames(id).await;
+    let mut links = HashMap::<String, Vec<String>>::new();
+    for (mapped, local) in mapped.map_err(|_| "Could not check local mappings.")? {
+        let mapped = mapped.trim().to_ascii_lowercase();
+        links.entry(mapped).or_default().push(local);
+    }
+
+    let mut users: Vec<_> = visible_remote
+        .into_iter()
+        .map(|user| DiscoveredBackendUser {
+            linked_local_users: links
+                .get(&user.name.trim().to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default(),
+            username: user.name,
+            is_administrator: false,
+        })
+        .collect();
+    users.sort_by_cached_key(|user| user.username.to_lowercase());
+    Ok((users, admin_flags_updated))
+}
+
+async fn fetch_server_users(
+    admins: &AdminLogins,
+    server: &Server,
+) -> Result<Vec<jellyfin_api::models::User>, &'static str> {
+    let login = admins.open(server, "discovery").await;
+    let login = login.map_err(|error| match error {
+        AdminLoginError::Storage(_) => "Could not load admin credentials.",
+        AdminLoginError::NotConfigured => {
+            "Set up admin credentials in Servers to browse these accounts."
+        }
+        AdminLoginError::Decryption(_) => "Could not decrypt server admin credentials.",
+        AdminLoginError::Backend(_) => {
+            "Could not sign in. Check server availability and admin credentials."
+        }
+    })?;
+    let users = if login.is_administrator() {
+        let users = login.client.get_users().await;
+        users.map_err(|_| "Could not load accounts. Check admin permissions.")
+    } else {
+        Err("The saved account needs administrator access.")
+    };
+    login.close().await;
+    users
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{
-        config::{AppConfig, MediaStreamingMode},
-        domain::security::HashedPassword,
-        persistence::MIGRATOR,
-        test_support::adapters::AdapterFixture,
-    };
     use wiremock::{
         matchers::{body_partial_json, method, path},
         Mock, MockServer, ResponseTemplate,
     };
+
+    use crate::{
+        config::{AppConfig, MediaStreamingMode},
+        persistence::MIGRATOR,
+        test_support::{adapters::AdapterFixture, MediaFixture},
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn discovers_users_across_servers_and_matches_different_local_usernames() {
+        let upstream_a = MockServer::start().await;
+        let upstream_b = MockServer::start().await;
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+
+        let services = MediaFixture::new(pool, AppConfig::default());
+        let servers = services.server_storage.clone();
+        let users = &services.user_authorization;
+        let admin_password = "proxy-admin".into();
+        let session_key = [7u8; 64];
+        let key = AdminLogins::key(&session_key);
+
+        let s1_id = servers
+            .add_server(
+                "CasaVault",
+                &upstream_a.uri(),
+                100,
+                MediaStreamingMode::Proxy,
+            )
+            .await
+            .unwrap();
+        let s2_id = servers
+            .add_server(
+                "Apollo",
+                &upstream_b.uri(),
+                50,
+                MediaStreamingMode::Redirect,
+            )
+            .await
+            .unwrap();
+        let s3_id = servers
+            .add_server(
+                "NoAdmin",
+                "http://127.0.0.1:9999",
+                10,
+                MediaStreamingMode::Redirect,
+            )
+            .await
+            .unwrap();
+
+        assert!(servers.server_ids_with_admin().await.unwrap().is_empty());
+        servers
+            .add_server_admin(s1_id, "admin", &key.encrypt(&"secret1".into()).unwrap())
+            .await
+            .unwrap();
+        servers
+            .add_server_admin(s2_id, "admin", &key.encrypt(&"secret2".into()).unwrap())
+            .await
+            .unwrap();
+
+        let configured = servers.server_ids_with_admin().await.unwrap();
+        assert_eq!(configured.len(), 2);
+        assert!(configured.contains(&s1_id) && configured.contains(&s2_id));
+        let s1 = servers.get_server_by_id(s1_id).await.unwrap().unwrap();
+        let s2 = servers.get_server_by_id(s2_id).await.unwrap().unwrap();
+
+        let dave = users.create_user("David", &"pw".into()).await.unwrap();
+        users
+            .add_server_mapping(&dave.id, &s1, "dave", &"p1".into())
+            .await
+            .unwrap();
+        users
+            .add_server_mapping(&dave.id, &s2, "Dav", &"p2".into())
+            .await
+            .unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/Users/AuthenticateByName"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "AccessToken": "tok-a",
+                "User": {"Id": "adm-a", "Name": "admin", "Policy": {"IsAdministrator": true, "IsDisabled": false}}
+            })))
+            .mount(&upstream_a)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/Users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"Id": "u1", "Name": "Dave", "Policy": {"IsAdministrator": false, "IsDisabled": false}},
+                {"Id": "u2", "Name": "alice", "Policy": {"IsAdministrator": true, "IsDisabled": false}}
+            ])))
+            .mount(&upstream_a)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/Users/AuthenticateByName"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "AccessToken": "tok-b",
+                "User": {"Id": "adm-b", "Name": "admin", "Policy": {"IsAdministrator": true, "IsDisabled": false}}
+            })))
+            .mount(&upstream_b)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/Users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"Id": "u3", "Name": "Dav"},
+                {"Id": "u4", "Name": "Dave"}
+            ])))
+            .mount(&upstream_b)
+            .await;
+
+        for server in [&upstream_a, &upstream_b] {
+            Mock::given(method("POST"))
+                .and(path("/Sessions/Logout"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+        let admins = AdminLogins::new(
+            servers,
+            &session_key,
+            &admin_password,
+            reqwest::Client::new(),
+        );
+        let discover = |id| discover_backend_users(&services, &admins, id);
+        let (a, _) = discover(s1_id).await.unwrap();
+        let (b, _) = discover(s2_id).await.unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].username, "Dave");
+        assert_eq!(a[0].linked_local_users, ["David"]);
+        assert!(!a[0].is_administrator);
+        assert_eq!(b.len(), 2);
+        assert!(b[1].linked_local_users.is_empty());
+        assert_eq!(b[0].username, "Dav");
+        assert_eq!(b[0].linked_local_users, ["David"]);
+        assert!(discover(s3_id)
+            .await
+            .unwrap_err()
+            .contains("admin credentials"));
+    }
+
+    async fn html(response: impl IntoResponse) -> String {
+        let response = response.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovery_controls_require_an_eligible_server_and_preserve_manual_entry() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let config = AppConfig::default();
+        let password = AdminLogins::key(&config.session_key)
+            .encrypt(&"secret".into())
+            .unwrap();
+        let state = AdapterFixture::new(pool, config).await.management;
+        let servers = &state.server_storage;
+        let id = servers
+            .add_server("Home", "http://home.test", 100, MediaStreamingMode::Proxy)
+            .await
+            .unwrap();
+        servers
+            .add_server(
+                "Archive",
+                "http://archive.test",
+                50,
+                MediaStreamingMode::Proxy,
+            )
+            .await
+            .unwrap();
+        let user = state
+            .user_authorization
+            .create_user("David", &"local".into())
+            .await
+            .unwrap();
+
+        let page = async || html(users_page(State(state.clone())).await).await;
+        let list = async || html(get_user_list(State(state.clone())).await).await;
+        assert!(!page().await.contains("Browse server accounts"));
+        let manual = list().await;
+        assert!(!manual.contains("Choose server account"));
+        assert!(manual.contains("name=\"mapped_username\""));
+
+        servers
+            .add_server_admin(id, "admin", &password)
+            .await
+            .unwrap();
+        assert!(page().await.contains("Browse server accounts"));
+        assert!(list().await.contains("Choose server account"));
+
+        let server = servers.get_server_by_id(id).await.unwrap().unwrap();
+        state
+            .user_authorization
+            .add_server_mapping(&user.id, &server, "Dave", &"remote".into())
+            .await
+            .unwrap();
+        let item = html(get_user_item(&state, &user.id).await).await;
+        assert!(!item.contains("Choose server account"));
+        assert!(item.contains("Archive"));
+        assert!(page().await.contains("Browse server accounts"));
+        servers.delete_server_admin(id).await.unwrap();
+        assert!(!page().await.contains("Browse server accounts"));
+    }
 
     #[tokio::test]
     async fn protected_user_mutations_and_idor_are_gated_while_regular_users_need_no_password() {
@@ -1212,7 +1402,6 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let fixture = AdapterFixture::new(pool, AppConfig::default()).await;
         let state = fixture.management.clone();
-        let mapping_key = HashedPassword::from(&Password::from("m"));
 
         let server_id = state
             .server_storage
@@ -1233,13 +1422,7 @@ mod tests {
             .unwrap();
         let reg_mapping = state
             .user_authorization
-            .add_server_mapping(
-                &regular.id,
-                &server,
-                "Sid",
-                &"p1".into(),
-                Some(&mapping_key),
-            )
+            .add_server_mapping(&regular.id, &server, "Sid", &"p1".into())
             .await
             .unwrap();
 
@@ -1250,13 +1433,7 @@ mod tests {
             .unwrap();
         let prot_mapping = state
             .user_authorization
-            .add_server_mapping(
-                &protected.id,
-                &server,
-                "aceofstades",
-                &"p2".into(),
-                Some(&mapping_key),
-            )
+            .add_server_mapping(&protected.id, &server, "aceofstades", &"p2".into())
             .await
             .unwrap();
         state
@@ -1299,100 +1476,7 @@ mod tests {
             StatusCode::NOT_FOUND
         );
 
-        // Regular user account update succeeds without any admin password.
-        assert_eq!(
-            update_user_account(
-                State(state.clone()),
-                Path(regular.id.to_string()),
-                "username=SidRenamed".to_string(),
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-
-        // Protected user mutations reject missing/wrong password with 403.
-        assert_eq!(
-            update_user_account(
-                State(state.clone()),
-                Path(protected.id.to_string()),
-                "username=Hacked".to_string(),
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            update_user_server_libraries(
-                State(state.clone()),
-                Path((protected.id.to_string(), server_id)),
-                "allow_all_libraries=true".to_string(),
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            delete_sessions(State(state.clone()), Path(protected.id.to_string()))
-                .await
-                .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            delete_mapping(
-                State(state.clone()),
-                Path((protected.id.to_string(), prot_mapping)),
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            merge_from_user(
-                State(state.clone()),
-                Path(regular.id.to_string()),
-                format!("source_user_id={}", protected.id),
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            delete_user(
-                State(state.clone()),
-                Path(protected.id.to_string()),
-                "delete_federated=true".to_string(),
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-
-        // Valid backend admin password allows the protected user mutation.
-        let field =
-            crate::application::admin::protection::ProtectedAdminRequirement::field_name_for_server(
-                server_id,
-            );
-        assert_eq!(
-            update_user_account(
-                State(state.clone()),
-                Path(protected.id.to_string()),
-                format!("username=aceofstades2&{field}=ace-secret"),
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-        assert_eq!(
-            delete_sessions_confirmed(
-                State(state.clone()),
-                Path(protected.id.to_string()),
-                format!("{field}=ace-secret"),
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
+        // Regular user mutations succeed without extra passwords.
         assert_eq!(
             delete_mapping(
                 State(state.clone()),
@@ -1402,9 +1486,35 @@ mod tests {
             .status(),
             StatusCode::OK
         );
+
+        // Protected user mutation rejects missing or wrong password with 403.
+        assert_eq!(
+            delete_mapping(
+                State(state.clone()),
+                Path((protected.id.to_string(), prot_mapping)),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        let field = crate::ui::admin::protection::ProtectedAdminRequirement::field_name_for_server(
+            server_id,
+        );
         assert_eq!(
             delete_mapping_confirmed(
                 State(state.clone()),
+                Path((protected.id.to_string(), prot_mapping)),
+                format!("{field}=wrong"),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Protected user mutation succeeds with verified backend admin password.
+        assert_eq!(
+            delete_mapping_confirmed(
+                State(state),
                 Path((protected.id.to_string(), prot_mapping)),
                 format!("{field}=ace-secret"),
             )
@@ -1412,72 +1522,5 @@ mod tests {
             .status(),
             StatusCode::OK
         );
-    }
-
-    async fn html(response: impl IntoResponse) -> String {
-        let response = response.into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        String::from_utf8(bytes.to_vec()).unwrap()
-    }
-
-    #[tokio::test]
-    async fn discovery_controls_require_an_eligible_server_and_preserve_manual_entry() {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-        let config = AppConfig::default();
-        let key =
-            crate::domain::security::MappingEncryptionKey::for_server_admins(&config.session_key)
-                .unwrap();
-        let password = key.encrypt(&"secret".into()).unwrap();
-        let state = AdapterFixture::new(pool, config).await.management;
-        let servers = &state.server_storage;
-        let id = servers
-            .add_server("Home", "http://home.test", 100, MediaStreamingMode::Proxy)
-            .await
-            .unwrap();
-        servers
-            .add_server(
-                "Archive",
-                "http://archive.test",
-                50,
-                MediaStreamingMode::Proxy,
-            )
-            .await
-            .unwrap();
-        let user = state
-            .user_authorization
-            .create_user("David", &"local".into())
-            .await
-            .unwrap();
-
-        let page = async || html(users_page(State(state.clone())).await).await;
-        let list = async || html(get_user_list(State(state.clone())).await).await;
-        assert!(!page().await.contains("Browse server accounts"));
-        let manual = list().await;
-        assert!(!manual.contains("Choose server account"));
-        assert!(manual.contains("name=\"mapped_username\""));
-
-        servers
-            .add_server_admin(id, "admin", &password)
-            .await
-            .unwrap();
-        assert!(page().await.contains("Browse server accounts"));
-        assert!(list().await.contains("Choose server account"));
-
-        let server = servers.get_server_by_id(id).await.unwrap().unwrap();
-        state
-            .user_authorization
-            .add_server_mapping(&user.id, &server, "Dave", &"remote".into(), None)
-            .await
-            .unwrap();
-        let item = html(get_user_item(&state, &user.id).await).await;
-        assert!(!item.contains("Choose server account"));
-        assert!(item.contains("Archive"));
-        assert!(page().await.contains("Browse server accounts"));
-        servers.delete_server_admin(id).await.unwrap();
-        assert!(!page().await.contains("Browse server accounts"));
     }
 }

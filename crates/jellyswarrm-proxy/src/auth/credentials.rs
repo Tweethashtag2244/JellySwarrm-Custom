@@ -4,7 +4,6 @@ use argon2::{
     Argon2,
 };
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 
 use crate::domain::security::{HashedPassword, Password};
 
@@ -46,7 +45,7 @@ pub(crate) async fn hash_argon2_password_async(password: Password) -> Result<Str
     .await
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) enum LocalCredential {
     Passwordless,
     Password(HashedPassword),
@@ -98,13 +97,6 @@ impl LocalCredential {
         }
     }
 
-    pub(crate) fn mapping_key(&self) -> HashedPassword {
-        match self {
-            Self::Passwordless => HashedPassword::from_password(""),
-            Self::Password(password_hash) | Self::Argon2(password_hash) => password_hash.clone(),
-        }
-    }
-
     pub(crate) fn session_auth_hash(&self) -> &[u8] {
         match self {
             Self::Passwordless => Self::EMPTY_PASSWORD_HASH.as_bytes(),
@@ -122,8 +114,12 @@ impl LocalCredential {
         }
     }
 
+    /// Old installations also encrypted the user's mappings with it.
     pub(super) fn stored_hash(&self) -> HashedPassword {
-        self.mapping_key()
+        match self {
+            Self::Passwordless => HashedPassword::from_password(""),
+            Self::Password(password_hash) | Self::Argon2(password_hash) => password_hash.clone(),
+        }
     }
 
     pub(super) fn from_storage(
