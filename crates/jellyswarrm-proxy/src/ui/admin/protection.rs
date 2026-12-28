@@ -419,11 +419,13 @@ impl AdminProtectionService {
                 field_name,
                 ..
             } => {
-                self.verify_server_admin_password(
-                    server_id,
-                    submitted_passwords.get(&field_name).map(String::as_str),
-                )
-                .await
+                let per_server_field =
+                    format!("{SERVER_ADMIN_PASSWORD_FIELD}_{}", server_id.as_i64());
+                let password = submitted_passwords
+                    .get(&per_server_field)
+                    .or_else(|| submitted_passwords.get(&field_name))
+                    .map(String::as_str);
+                self.verify_server_admin_password(server_id, password).await
             }
             MappingProtectionRequirement::FallbackUserAdmins(reqs) => {
                 for req in reqs {
