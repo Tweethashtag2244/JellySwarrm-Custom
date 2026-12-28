@@ -89,6 +89,8 @@ fn routes() -> Router<Services> {
             .nest("/Users", Router::new()
                 .route("/AuthenticateByName", post(accounts::authenticate_by_name))
                 .route("/AuthenticateWithQuickConnect", post(quick_connect::authenticate))
+                .route("/Password", post(accounts::change_password))
+                .route("/{user_id}/Password", post(accounts::change_password))
                 .route("/Public", get(accounts::public_users))
                 .route("/Me", get(accounts::me))
                 .route("/{user_id}", get(accounts::user_by_id))
@@ -171,6 +173,8 @@ fn routes() -> Router<Services> {
                 .route("/{item_id}/master.m3u8", media_get(resources::resource))
                 .route("/{item_id}/main.m3u8", media_get(resources::resource))
                 .route("/{item_id}/live.m3u8", media_get(resources::resource))
+                .route("/{item_id}/hls/{*path}", media_get(resources::resource)
+                    .layer(middleware::map_request(request::require_forwarding_access)))
                 .route("/{item_id}/hls1/{*path}", media_get(resources::resource)))
             // Sessions and remote control. Only playback reports reach a backend.
             .route("/Sessions", get(sessions::list))

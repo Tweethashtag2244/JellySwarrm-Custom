@@ -10,7 +10,7 @@ use jellyfin_api::JellyfinClient;
 use jellyswarrm_media::ServerId;
 
 use crate::{
-    auth::{service::CredentialFormat, temporary_login::AdminLogins, UserAuthorizationService},
+    auth::{temporary_login::AdminLogins, UserAuthorizationService},
     domain::security::constant_time_eq_secret,
     servers::{url::ServerUrl, Server, ServerStorageService},
 };
@@ -417,11 +417,9 @@ impl AdminProtectionService {
             }
         }
 
-        if admin.credential_format == CredentialFormat::SessionV1 {
-            if let Ok(stored) = self.admins.encryption_key().decrypt(&admin.password) {
-                if constant_time_eq_secret(entered, stored.as_str()) {
-                    return Ok(());
-                }
+        if let Ok(stored) = self.admins.encryption_key().decrypt(&admin.password) {
+            if constant_time_eq_secret(entered, stored.as_str()) {
+                return Ok(());
             }
         }
 
@@ -435,7 +433,7 @@ impl AdminProtectionService {
         server: &Server,
         admin: &crate::servers::storage::ServerAdmin,
     ) -> Option<(Vec<String>, Vec<String>)> {
-        let password = self.admins.decrypt_server_admin(admin).await.ok()?;
+        let password = self.admins.encryption_key().decrypt(&admin.password).ok()?;
         let client = JellyfinClient::new_with_client(
             server.url.as_str(),
             jellyfin_api::ClientInfo {
@@ -492,12 +490,7 @@ mod tests {
 
         let servers = Arc::new(ServerStorageService::new(pool.clone()));
         let users = Arc::new(UserAuthorizationService::new(pool));
-        let admins = AdminLogins::new(
-            servers.clone(),
-            &[7u8; 64],
-            &"admin".into(),
-            reqwest::Client::new(),
-        );
+        let admins = AdminLogins::new(servers.clone(), &[7u8; 64], reqwest::Client::new());
 
         let s1_id = servers
             .add_server(
@@ -636,12 +629,7 @@ mod tests {
 
         let servers = Arc::new(ServerStorageService::new(pool.clone()));
         let users = Arc::new(UserAuthorizationService::new(pool));
-        let admins = AdminLogins::new(
-            servers.clone(),
-            &[7u8; 64],
-            &"admin".into(),
-            reqwest::Client::new(),
-        );
+        let admins = AdminLogins::new(servers.clone(), &[7u8; 64], reqwest::Client::new());
         let admin_key = admins.encryption_key().clone();
 
         let s_online = servers
@@ -744,12 +732,7 @@ mod tests {
 
         let servers = Arc::new(ServerStorageService::new(pool.clone()));
         let users = Arc::new(UserAuthorizationService::new(pool));
-        let admins = AdminLogins::new(
-            servers.clone(),
-            &[7u8; 64],
-            &"admin".into(),
-            reqwest::Client::new(),
-        );
+        let admins = AdminLogins::new(servers.clone(), &[7u8; 64], reqwest::Client::new());
         let admin_key = admins.encryption_key().clone();
 
         let casavault_id = servers

@@ -79,8 +79,10 @@ pub(crate) async fn save_settings(
     if form.admin_password.is_empty()
         || !state
             .credentials
-            .verify_password(&Password::from(form.admin_password))
+            .credential
+            .verify_async(&Password::from(form.admin_password))
             .await
+            .unwrap_or(false)
     {
         let mut response = (
             StatusCode::FORBIDDEN,
@@ -229,6 +231,7 @@ mod tests {
             password: Password::from(hashed),
             ..Default::default()
         };
+        std::fs::write(&paths.config, toml::to_string_pretty(&cfg).unwrap()).unwrap();
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::persistence::MIGRATOR.run(&pool).await.unwrap();
         let fixture = crate::test_support::adapters::AdapterFixture::new(pool, cfg).await;

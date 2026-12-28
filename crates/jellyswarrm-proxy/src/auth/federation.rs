@@ -271,27 +271,18 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let storage = Arc::new(ServerStorageService::new(pool.clone()));
         let users = UserAuthorizationService::new(pool);
-        let credentials = AppConfig::default().startup_config().credentials;
+        let key = AppConfig::default().session_key;
         let backend = MockServer::start().await;
         let server = storage
             .add_server("media", &backend.uri(), 1, MediaStreamingMode::Proxy)
             .await
             .unwrap();
-        let admin_password = credentials.password();
-        let session_key = [7u8; 64];
-        let admins = AdminLogins::new(
-            storage.clone(),
-            &session_key,
-            &admin_password,
-            reqwest::Client::new(),
-        );
-        let password = AdminLogins::key(&session_key)
-            .encrypt(&"secret".into())
-            .unwrap();
+        let password = AdminLogins::key(&key).encrypt(&"secret".into()).unwrap();
         storage
             .add_server_admin(server, "admin", &password)
             .await
             .unwrap();
+        let admins = AdminLogins::new(storage, &key, reqwest::Client::new());
         for name in ["admin", "existing"] {
             Mock::given(path("/Users/AuthenticateByName"))
                 .and(body_partial_json(json!({"Username":name})))
@@ -358,7 +349,6 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
         let storage = Arc::new(ServerStorageService::new(pool));
-        let credentials = AppConfig::default().startup_config().credentials;
         let backend = MockServer::start().await;
         let server = storage
             .add_server("media", &backend.uri(), 1, MediaStreamingMode::Proxy)
@@ -372,12 +362,7 @@ mod tests {
             .add_server_admin(server, "admin", &password)
             .await
             .unwrap();
-        let admins = AdminLogins::new(
-            storage,
-            &session_key,
-            &credentials.password(),
-            reqwest::Client::new(),
-        );
+        let admins = AdminLogins::new(storage, &session_key, reqwest::Client::new());
 
         Mock::given(path("/Users/AuthenticateByName"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({

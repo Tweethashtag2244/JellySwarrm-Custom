@@ -159,16 +159,13 @@ impl EncryptionKey {
         Self::derive(secret, b"jellyswarrm/authorization-session/v1")
     }
 
-    /// For administrator accounts, and for backend credentials of old
-    /// installations: a password or its hash is the key.
-    pub(crate) fn from_password(password_or_hash: &str) -> Self {
-        Self(Sha256::digest(password_or_hash).into())
-    }
-
-    /// For saved backend server administrator credentials, derived from the
-    /// persistent UI session secret with a dedicated purpose label.
     pub(crate) fn for_server_admins(secret: &[u8]) -> Result<Self, EncryptionError> {
         Self::derive(secret, b"jellyswarrm/server-admin/v1")
+    }
+
+    /// Legacy credentials only.
+    pub(crate) fn from_password(password_or_hash: &str) -> Self {
+        Self(Sha256::digest(password_or_hash).into())
     }
 
     fn derive(secret: &[u8], purpose: &[u8]) -> Result<Self, EncryptionError> {
@@ -252,6 +249,7 @@ mod tests {
         for other in [
             EncryptionKey::for_mappings(&[8u8; 64]).unwrap(),
             EncryptionKey::for_authorization_sessions(&secret).unwrap(),
+            EncryptionKey::for_server_admins(&secret).unwrap(),
             EncryptionKey::from_password("password"),
         ] {
             assert!(other.decrypt(&encrypted).is_err());

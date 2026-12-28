@@ -74,7 +74,6 @@ impl ManagementState {
         let admins = AdminLogins::new(
             services.server_storage.clone(),
             &startup.session_key,
-            &credentials.password(),
             services.reqwest_client.clone(),
         );
         let admin_protection = AdminProtectionService::new(
