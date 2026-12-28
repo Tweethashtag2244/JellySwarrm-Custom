@@ -33,6 +33,7 @@ pub(crate) struct ServerWithAdmin {
     pub(crate) has_admin: bool,
     pub(crate) is_redirect: bool,
     pub(crate) is_proxy: bool,
+    pub(crate) admin_prompt_label: String,
 }
 
 #[derive(Template)]
@@ -131,16 +132,22 @@ fn swap_error(status: StatusCode, message: &str) -> Response {
 async fn server_list(state: &ManagementState) -> Result<ServerListTemplate, sqlx::Error> {
     let with_admin = state.server_storage.server_ids_with_admin().await?;
     let servers = state.server_storage.list_servers().await?;
+    let mut views = Vec::with_capacity(servers.len());
+    for server in servers {
+        let admin_prompt_label = state
+            .admin_protection
+            .server_admin_prompt_label(server.id, &server.name)
+            .await;
+        views.push(ServerWithAdmin {
+            has_admin: with_admin.contains(&server.id),
+            is_redirect: server.media_streaming_mode == MediaStreamingMode::Redirect,
+            is_proxy: server.media_streaming_mode == MediaStreamingMode::Proxy,
+            admin_prompt_label,
+            server,
+        });
+    }
     Ok(ServerListTemplate {
-        servers: servers
-            .into_iter()
-            .map(|server| ServerWithAdmin {
-                has_admin: with_admin.contains(&server.id),
-                is_redirect: server.media_streaming_mode == MediaStreamingMode::Redirect,
-                is_proxy: server.media_streaming_mode == MediaStreamingMode::Proxy,
-                server,
-            })
-            .collect(),
+        servers: views,
         ui_route: state.paths.ui_route(),
     })
 }

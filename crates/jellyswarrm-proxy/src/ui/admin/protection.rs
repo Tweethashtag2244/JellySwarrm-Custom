@@ -32,6 +32,11 @@ impl ProtectedAdminRequirement {
 
 pub(crate) const SERVER_ADMIN_PASSWORD_FIELD: &str = "server_admin_password";
 
+pub(crate) struct PasswordPromptView {
+    pub(crate) label: String,
+    pub(crate) field_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MappingProtectionRequirement {
     None,
@@ -43,6 +48,37 @@ pub(crate) enum MappingProtectionRequirement {
         field_name: String,
     },
     FallbackUserAdmins(Vec<ProtectedAdminRequirement>),
+}
+
+pub(crate) fn prompts_from_mapping_protection(
+    req: MappingProtectionRequirement,
+) -> Vec<PasswordPromptView> {
+    match req {
+        MappingProtectionRequirement::None => Vec::new(),
+        MappingProtectionRequirement::BackendAdmin(r) => vec![PasswordPromptView {
+            label: format!("Admin password for '{}' on {}", r.username, r.server_name),
+            field_name: r.field_name,
+        }],
+        MappingProtectionRequirement::ServerAdmin {
+            server_name,
+            admin_username,
+            field_name,
+            ..
+        } => vec![PasswordPromptView {
+            label: format!(
+                "Server admin password for '{}' on {}",
+                admin_username, server_name
+            ),
+            field_name,
+        }],
+        MappingProtectionRequirement::FallbackUserAdmins(reqs) => reqs
+            .into_iter()
+            .map(|r| PasswordPromptView {
+                label: format!("Admin password for '{}' on {}", r.username, r.server_name),
+                field_name: r.field_name,
+            })
+            .collect(),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -227,8 +263,64 @@ impl AdminProtectionService {
         Ok(deduped.into_values().collect())
     }
 
+    /// Find the real mapped backend administrator (server owner) for `server_id`,
+    /// excluding the service account configured in `server_admins`.
+    pub(crate) async fn owner_admin_for_server(
+        &self,
+        server_id: ServerId,
+    ) -> Result<Option<ProtectedAdminRequirement>, ProtectionError> {
+        let Some(server) = self.servers.get_server_by_id(server_id).await? else {
+            return Ok(None);
+        };
+        let service_admin = self
+            .servers
+            .get_server_admin(server_id)
+            .await?
+            .map(|admin| admin.username.trim().to_ascii_lowercase());
+        let mut mappings = self.users.mappings_on(server_id).await?;
+        mappings.sort_by_key(|m| m.id);
+        for mapping in mappings {
+            if !mapping.is_backend_admin {
+                continue;
+            }
+            let username = mapping.auth.username().trim();
+            if username.is_empty() {
+                continue;
+            }
+            if service_admin
+                .as_deref()
+                .is_some_and(|svc| username.eq_ignore_ascii_case(svc))
+            {
+                continue;
+            }
+            return Ok(Some(ProtectedAdminRequirement {
+                server_id,
+                server_name: server.name,
+                server_url: server.url,
+                username: username.to_string(),
+                field_name: ProtectedAdminRequirement::field_name_for_server(server_id),
+            }));
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn server_admin_prompt_label(
+        &self,
+        server_id: ServerId,
+        server_name: &str,
+    ) -> String {
+        if let Ok(Some(owner)) = self.owner_admin_for_server(server_id).await {
+            format!("Admin password for '{}' on {}", owner.username, server_name)
+        } else {
+            format!("Server Admin Password for {server_name}")
+        }
+    }
+
     /// Determine which admin password(s) gate per-server mapping actions
-    /// (`Library Access` and `Remove`) for `user_id` on `server_id`.
+    /// (`User access` and `Remove`) for `user_id` on `server_id`.
+    /// Ordinary (non-admin) users need no password. For protected admin users,
+    /// prefer that server's real mapped owner admin over the `server_admins`
+    /// service account.
     pub(crate) async fn mapping_protection_for_user_server(
         &self,
         user_id: &str,
@@ -243,6 +335,9 @@ impl AdminProtectionService {
         }
         if let Some(req) = protected.iter().find(|r| r.server_id == server_id).cloned() {
             return Ok(MappingProtectionRequirement::BackendAdmin(req));
+        }
+        if let Some(owner) = self.owner_admin_for_server(server_id).await? {
+            return Ok(MappingProtectionRequirement::BackendAdmin(owner));
         }
         if let Some(server) = self.servers.get_server_by_id(server_id).await? {
             if let Some(admin) = self.servers.get_server_admin(server_id).await? {
@@ -284,8 +379,13 @@ impl AdminProtectionService {
             )));
         };
         match client.authenticate_by_name(&req.username, entered).await {
-            Ok(_) => {
+            Ok(user) => {
                 let _ = client.logout().await;
+                if !user.policy.is_some_and(|p| p.is_administrator) {
+                    return Err(ProtectionError::ServerAdminNotAdministrator {
+                        server_name: req.server_name.clone(),
+                    });
+                }
                 Ok(())
             }
             Err(jellyfin_api::error::Error::AuthenticationFailed(_)) => Err(
@@ -364,9 +464,10 @@ impl AdminProtectionService {
         Ok(())
     }
 
-    /// Require and verify the configured server administrator password before
-    /// mutating server-level settings, admin credentials, or deleting the server.
-    /// Servers without configured admin credentials are unaffected.
+    /// Require and verify the server owner administrator password (falling back
+    /// to the configured `server_admins` account only when no owner admin is
+    /// mapped) before mutating server-level settings, admin credentials, or
+    /// deleting the server. Servers without any admin are unaffected.
     pub(crate) async fn verify_server_admin_password(
         &self,
         server_id: ServerId,
@@ -375,10 +476,52 @@ impl AdminProtectionService {
         let Some(server) = self.servers.get_server_by_id(server_id).await? else {
             return Ok(());
         };
+        let entered = submitted_password.unwrap_or_default();
+        if let Some(owner) = self.owner_admin_for_server(server_id).await? {
+            if entered.is_empty() {
+                return Err(ProtectionError::UserAdminPasswordRequired(Box::new(owner)));
+            }
+            let client = JellyfinClient::new_with_client(
+                owner.server_url.as_str(),
+                jellyfin_api::ClientInfo {
+                    device_id: format!("jellyswarrm-server-confirm-{}", uuid::Uuid::new_v4()),
+                    ..crate::config::CLIENT_INFO.clone()
+                },
+                self.transport.clone(),
+            );
+            if let Ok(client) = client {
+                match client.authenticate_by_name(&owner.username, entered).await {
+                    Ok(user) => {
+                        let _ = client.logout().await;
+                        if !user.policy.is_some_and(|p| p.is_administrator) {
+                            return Err(ProtectionError::ServerAdminNotAdministrator {
+                                server_name: owner.server_name,
+                            });
+                        }
+                        return Ok(());
+                    }
+                    Err(jellyfin_api::error::Error::AuthenticationFailed(_)) => {
+                        return Err(ProtectionError::InvalidUserAdminPassword(Box::new(owner)));
+                    }
+                    Err(_) => {
+                        // Only fall back to stored encrypted owner mapping credential
+                        // when the backend server itself is unreachable, never on 401.
+                    }
+                }
+            }
+            if self
+                .users
+                .verify_backend_admin_mapping_password(server_id, &owner.username, entered)
+                .await?
+            {
+                return Ok(());
+            }
+            return Err(ProtectionError::InvalidUserAdminPassword(Box::new(owner)));
+        }
+
         let Some(admin) = self.servers.get_server_admin(server_id).await? else {
             return Ok(());
         };
-        let entered = submitted_password.unwrap_or_default();
         if entered.is_empty() {
             return Err(ProtectionError::ServerAdminPasswordRequired {
                 server_name: server.name,
@@ -806,7 +949,7 @@ mod tests {
         users.set_mapping_backend_admin(m_cv, true).await.unwrap();
 
         let protection =
-            AdminProtectionService::new(servers, users, admins, reqwest::Client::new());
+            AdminProtectionService::new(servers, users.clone(), admins, reqwest::Client::new());
 
         // Ordinary user requires no password anywhere.
         assert_eq!(
@@ -831,7 +974,8 @@ mod tests {
                 if r.server_id == casavault_id && r.username == "ajprox"
         ));
 
-        // Non-admin server WITH configured server admin (Apollo) requires Apollo's server admin.
+        // Non-admin server WITH configured server admin (Apollo) falls back to server_admins
+        // only when no real mapped owner admin exists on Apollo.
         assert!(matches!(
             protection
                 .mapping_protection_for_user_server(&ansh.id, apollo_id, false)
@@ -846,6 +990,81 @@ mod tests {
                 && admin_username == "jellyswarrm"
                 && field_name == SERVER_ADMIN_PASSWORD_FIELD
         ));
+
+        // Once a real owner admin (aceofstades) is mapped on Apollo, Apollo actions and
+        // server-level settings prefer aceofstades instead of the jellyswarrm service account.
+        let ace = users
+            .create_user("aceofstades", &"pw".into())
+            .await
+            .unwrap();
+        let m_ap_ace = users
+            .add_server_mapping(&ace.id, &apollo, "aceofstades", &"ace-pw".into())
+            .await
+            .unwrap();
+        users
+            .add_server_mapping(&ace.id, &casavault, "rahul", &"p-rahul".into())
+            .await
+            .unwrap();
+        users
+            .set_mapping_backend_admin(m_ap_ace, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            protection
+                .mapping_protection_for_user_server(&ansh.id, apollo_id, false)
+                .await
+                .unwrap(),
+            MappingProtectionRequirement::BackendAdmin(ref r)
+                if r.server_id == apollo_id && r.username == "aceofstades"
+        ));
+        assert!(matches!(
+            protection
+                .mapping_protection_for_user_server(&ace.id, casavault_id, false)
+                .await
+                .unwrap(),
+            MappingProtectionRequirement::BackendAdmin(ref r)
+                if r.server_id == casavault_id && r.username == "ajprox"
+        ));
+        assert_eq!(
+            protection
+                .server_admin_prompt_label(apollo_id, "Apollo")
+                .await,
+            "Admin password for 'aceofstades' on Apollo"
+        );
+        // Server-level action on Apollo rejects missing & service-admin password, accepts aceofstades.
+        Mock::given(method("POST"))
+            .and(path("/Users/AuthenticateByName"))
+            .and(body_partial_json(
+                serde_json::json!({"Username": "aceofstades", "Pw": "ace-pw"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "AccessToken": "tok-ace",
+                "User": {"Id": "u-ace", "Name": "aceofstades", "Policy": {"IsAdministrator": true}}
+            })))
+            .mount(&apollo_mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/Users/AuthenticateByName"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&apollo_mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/Sessions/Logout"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&apollo_mock)
+            .await;
+        assert_eq!(
+            protection
+                .verify_server_admin_password(apollo_id, Some("apollo-admin-pw"))
+                .await
+                .unwrap_err()
+                .status_code(),
+            StatusCode::FORBIDDEN
+        );
+        protection
+            .verify_server_admin_password(apollo_id, Some("ace-pw"))
+            .await
+            .unwrap();
 
         // Non-admin server WITHOUT configured server admin falls back to linked user admins.
         assert!(matches!(

@@ -404,6 +404,38 @@ impl UserAuthorizationService {
         Ok(updated)
     }
 
+    /// Constant-time offline check against a mapped backend administrator's
+    /// stored `SessionV1` password (used only when the backend server is
+    /// unreachable, never on HTTP 401).
+    pub(crate) async fn verify_backend_admin_mapping_password(
+        &self,
+        server_id: ServerId,
+        username: &str,
+        candidate: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let wanted = username.trim();
+        for mapping in self.mappings_on(server_id).await? {
+            if !mapping.is_backend_admin
+                || mapping.credential_format != CredentialFormat::SessionV1
+                || !mapping.auth.username().trim().eq_ignore_ascii_case(wanted)
+            {
+                continue;
+            }
+            let Some(user) = self.get_user_by_id(&mapping.user_id).await? else {
+                continue;
+            };
+            if let Ok(saved) = self.decrypt_mapping(&user, &mapping, None) {
+                if crate::domain::security::constant_time_eq_secret(
+                    candidate,
+                    saved.secret.as_str(),
+                ) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn list_server_mappings(
         &self,
         user_id: &str,

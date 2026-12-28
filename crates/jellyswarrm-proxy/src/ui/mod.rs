@@ -142,10 +142,6 @@ fn routes() -> Router<ManagementState> {
             post(admin::users::delete_mapping_confirmed),
         )
         .route(
-            "/users/{user_id}/servers/{server_id}/libraries",
-            post(admin::users::update_user_server_libraries),
-        )
-        .route(
             "/users/{user_id}/login-screen",
             axum::routing::patch(admin::users::set_login_screen_visibility),
         )
@@ -194,6 +190,18 @@ fn routes() -> Router<ManagementState> {
             post(admin::servers::delete_server_admin_confirmed),
         )
         .route("/libraries", get(admin::libraries::libraries_page))
+        .route(
+            "/libraries/access",
+            get(admin::library_access::library_access_page),
+        )
+        .route(
+            "/libraries/access/users/{user_id}",
+            get(admin::library_access::get_user_library_access),
+        )
+        .route(
+            "/libraries/access/users/{user_id}/servers/{server_id}",
+            post(admin::library_access::update_user_server_libraries),
+        )
         .route("/libraries/check", get(admin::libraries::check_libraries))
         .route(
             "/libraries/list",

@@ -21,11 +21,13 @@ use crate::{
     },
     domain::security::Password,
     handlers::sessions::operations::end_user_sessions,
-    libraries::service::normalize_library_id,
     servers::Server,
     services::Services,
     ui::{
-        admin::protection::{MappingProtectionRequirement, ProtectionError},
+        admin::protection::{
+            prompts_from_mapping_protection, MappingProtectionRequirement, PasswordPromptView,
+            ProtectionError,
+        },
         render,
         server_mappings::ServerMappingError,
         state::ManagementState,
@@ -51,57 +53,12 @@ pub(crate) struct MergeTargetOption {
     pub(crate) username: String,
 }
 
-pub(crate) struct LibraryAccessOptionView {
-    pub(crate) library_id: String,
-    pub(crate) name: String,
-    pub(crate) collection_type: String,
-    pub(crate) allowed: bool,
-}
-
-pub(crate) struct PasswordPromptView {
-    pub(crate) label: String,
-    pub(crate) field_name: String,
-}
-
 pub(crate) struct ServerMappingView {
     pub(crate) mapping: ServerMapping,
     pub(crate) server: Server,
     pub(crate) session_count: i64,
-    pub(crate) allow_all_libraries: bool,
-    pub(crate) allowed_count: usize,
-    pub(crate) total_libraries: usize,
-    pub(crate) libraries: Vec<LibraryAccessOptionView>,
     pub(crate) is_backend_admin: bool,
     pub(crate) action_password_prompts: Vec<PasswordPromptView>,
-}
-
-fn prompts_from_mapping_protection(req: MappingProtectionRequirement) -> Vec<PasswordPromptView> {
-    match req {
-        MappingProtectionRequirement::None => Vec::new(),
-        MappingProtectionRequirement::BackendAdmin(r) => vec![PasswordPromptView {
-            label: format!("Admin password for '{}' on {}", r.username, r.server_name),
-            field_name: r.field_name,
-        }],
-        MappingProtectionRequirement::ServerAdmin {
-            server_name,
-            admin_username,
-            field_name,
-            ..
-        } => vec![PasswordPromptView {
-            label: format!(
-                "Server admin password for '{}' on {}",
-                admin_username, server_name
-            ),
-            field_name,
-        }],
-        MappingProtectionRequirement::FallbackUserAdmins(reqs) => reqs
-            .into_iter()
-            .map(|r| PasswordPromptView {
-                label: format!("Admin password for '{}' on {}", r.username, r.server_name),
-                field_name: r.field_name,
-            })
-            .collect(),
-    }
 }
 
 pub(crate) struct ProtectedAdminView {
@@ -186,17 +143,6 @@ pub(crate) async fn create_user_with_mappings(
         .inspect_err(|error| error!("Failed to count sessions: {error}"))
         .unwrap_or_default();
 
-    let policies = state
-        .virtual_library_service
-        .list_user_library_policies(&user.id)
-        .await
-        .unwrap_or_default();
-    let discovered_libraries = state
-        .virtual_library_service
-        .list_discovered_libraries()
-        .await
-        .unwrap_or_default();
-
     let protected_reqs = state
         .admin_protection
         .protected_admins_for_user(&user.id, false)
@@ -223,27 +169,6 @@ pub(crate) async fn create_user_with_mappings(
             for mapping in mappings {
                 if let Some(server) = servers.iter().find(|srv| srv.id == mapping.server_id) {
                     let count = sessions.get(&server.id.as_i64()).copied().unwrap_or(0);
-                    let policy = policies.get(&server.id).cloned().unwrap_or_default();
-                    let server_libs: Vec<LibraryAccessOptionView> = discovered_libraries
-                        .iter()
-                        .filter(|lib| lib.server_id == server.id)
-                        .map(|lib| {
-                            let norm_id = normalize_library_id(&lib.original_library_id);
-                            let allowed = policy.allow_all_libraries
-                                || policy.allowed_library_ids.contains(&norm_id);
-                            LibraryAccessOptionView {
-                                library_id: norm_id,
-                                name: lib.name.clone(),
-                                collection_type: match lib.collection_type.trim() {
-                                    "" => "mixed".to_string(),
-                                    ty => ty.to_ascii_lowercase(),
-                                },
-                                allowed,
-                            }
-                        })
-                        .collect();
-                    let total_libraries = server_libs.len();
-                    let allowed_count = server_libs.iter().filter(|l| l.allowed).count();
                     let is_backend_admin = mapping.is_backend_admin;
                     let mapping_req = state
                         .admin_protection
@@ -263,10 +188,6 @@ pub(crate) async fn create_user_with_mappings(
                         mapping,
                         server: server.clone(),
                         session_count: count,
-                        allow_all_libraries: policy.allow_all_libraries,
-                        allowed_count,
-                        total_libraries,
-                        libraries: server_libs,
                         is_backend_admin,
                         action_password_prompts,
                     });
@@ -905,63 +826,6 @@ pub(crate) async fn add_mapping(State(state): State<ManagementState>, body: Stri
     match popup {
         Some(message) => with_popup(item, message),
         None => item,
-    }
-}
-
-/// Update per-server library access allowlist for a user.
-pub(crate) async fn update_user_server_libraries(
-    State(state): State<ManagementState>,
-    Path((user_id, server_id)): Path<(String, ServerId)>,
-    body: String,
-) -> Response {
-    let params = parse_form_params(&body);
-    if let Err(err) = state
-        .admin_protection
-        .verify_user_server_action_password(&user_id, server_id, &params)
-        .await
-    {
-        return protection_error_popup(err);
-    }
-
-    let mut allow_all = false;
-    let mut allowed_ids = Vec::new();
-    for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
-        if k == "allow_all_libraries" && (v == "true" || v == "1" || v == "on") {
-            allow_all = true;
-        } else if k == "library_id" {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                allowed_ids.push(trimmed.to_string());
-            }
-        }
-    }
-
-    match state
-        .virtual_library_service
-        .set_user_server_library_policy(&user_id, server_id, allow_all, &allowed_ids)
-        .await
-    {
-        Ok(()) => {
-            state.catalog_snapshots.invalidate_all();
-            let msg = if allow_all {
-                "Updated library access: all libraries allowed on this server.".to_string()
-            } else {
-                format!(
-                    "Updated library access: {} library(ies) allowed on this server.",
-                    allowed_ids.len()
-                )
-            };
-            user_item_with_popup(&state, &user_id, msg).await
-        }
-        Err(e) => {
-            error!("Failed to update user library policy: {}", e);
-            user_item_with_popup(
-                &state,
-                &user_id,
-                "Failed to save library access policy.".to_string(),
-            )
-            .await
-        }
     }
 }
 
@@ -1740,71 +1604,8 @@ mod tests {
             );
         let ap_field = crate::ui::admin::protection::SERVER_ADMIN_PASSWORD_FIELD;
 
-        // Apollo Library Access for ansh rejects empty & ajprox's password, accepts Apollo server admin.
-        assert_eq!(
-            update_user_server_libraries(
-                State(state.clone()),
-                Path((ansh.id.to_string(), apollo_id)),
-                "allow_all_libraries=true".to_string(),
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            update_user_server_libraries(
-                State(state.clone()),
-                Path((ansh.id.to_string(), apollo_id)),
-                format!("allow_all_libraries=true&{cv_field}=ajprox-pw"),
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            update_user_server_libraries(
-                State(state.clone()),
-                Path((ansh.id.to_string(), apollo_id)),
-                format!("allow_all_libraries=true&{ap_field}=apollo-admin-pw"),
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-
-        // CasaVault Library Access for ansh rejects empty & Apollo server admin, accepts ajprox.
-        assert_eq!(
-            update_user_server_libraries(
-                State(state.clone()),
-                Path((ansh.id.to_string(), casavault_id)),
-                "allow_all_libraries=true".to_string(),
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            update_user_server_libraries(
-                State(state.clone()),
-                Path((ansh.id.to_string(), casavault_id)),
-                format!("allow_all_libraries=true&{ap_field}=apollo-admin-pw"),
-            )
-            .await
-            .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            update_user_server_libraries(
-                State(state.clone()),
-                Path((ansh.id.to_string(), casavault_id)),
-                format!("allow_all_libraries=true&{cv_field}=ajprox-pw"),
-            )
-            .await
-            .status(),
-            StatusCode::OK
-        );
-
-        // Removing Apollo mapping for ansh rejects ajprox's password, accepts Apollo server admin.
+        // Removing Apollo mapping for ansh rejects ajprox's password, accepts Apollo server admin
+        // (when no owner admin is mapped on Apollo).
         assert_eq!(
             delete_mapping_confirmed(
                 State(state.clone()),
@@ -1826,15 +1627,17 @@ mod tests {
             StatusCode::OK
         );
 
-        // Ordinary user Sid succeeds with no password.
-        assert_eq!(
-            update_user_server_libraries(
-                State(state),
-                Path((sid.id.to_string(), apollo_id)),
-                "allow_all_libraries=true".to_string(),
-            )
+        // Ordinary user Sid mapping removal succeeds with no password.
+        let sid_mapping = state
+            .user_authorization
+            .list_server_mappings(&sid.id)
             .await
-            .status(),
+            .unwrap()[0]
+            .id;
+        assert_eq!(
+            delete_mapping(State(state), Path((sid.id.to_string(), sid_mapping)))
+                .await
+                .status(),
             StatusCode::OK
         );
     }
