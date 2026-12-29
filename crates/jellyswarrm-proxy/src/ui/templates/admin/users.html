@@ -52,13 +52,13 @@
                 <article style="margin:0; padding:0.75rem 1rem;">
                     <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.75rem;">
                         <label style="margin:0; display:inline-flex; align-items:center; gap:0.5rem;">
-                            <input id="merge-include-{{ srv.id }}" type="checkbox" name="include_server_{{ srv.id }}" value="true">
+                            <input id="merge-include-{{ srv.id }}" type="checkbox" name="include_server_{{ srv.id }}" value="true" style="margin:0;">
                             <strong>{{ srv.name }}</strong>
                         </label>
                         {% if srv.has_admin %}
                         <label style="margin:0; display:inline-flex; align-items:center; gap:0.5rem;">
-                            <input type="checkbox" name="create_if_missing_{{ srv.id }}" value="true">
-                            <small>Create on server if missing</small>
+                            <input type="checkbox" name="create_if_missing_{{ srv.id }}" value="true" style="margin:0;">
+                            <span style="font-size:0.875em;">Create on server if missing</span>
                         </label>
                         {% endif %}
                     </div>
@@ -70,9 +70,9 @@
                             <input type="password" name="mapped_password_{{ srv.id }}" placeholder="Optional when using Jellyswarrm password" autocomplete="new-password" style="margin-bottom:0;">
                         </label>
                     </div>
-                    <label style="margin-top:0.4rem; margin-bottom:0; display:inline-flex; align-items:center; gap:0.5rem;">
-                        <input type="checkbox" name="use_local_password_{{ srv.id }}" value="true" checked>
-                        <small>Use Jellyswarrm password above</small>
+                    <label style="margin-top:0.5rem; margin-bottom:0; display:inline-flex; align-items:center; gap:0.5rem;">
+                        <input type="checkbox" name="use_local_password_{{ srv.id }}" value="true" checked style="margin:0;">
+                        <span style="font-size:0.875em;">Use Jellyswarrm password above</span>
                     </label>
                 </article>
                 {% endfor %}
