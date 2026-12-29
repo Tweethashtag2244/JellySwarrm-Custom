@@ -546,6 +546,17 @@ async fn merge_local_users_combines_distinct_usernames_across_three_servers() {
         .await
         .unwrap();
 
+    // Source user has a library limit on S2; it must move with the mapping.
+    sqlx::query(
+        "INSERT INTO user_library_limits (user_id, server_id, library_ids) VALUES (?, ?, ?)",
+    )
+    .bind(&source.id)
+    .bind(s2.id.as_i64())
+    .bind(r#"["anime-s2"]"#)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
     let report = f
         .merge_local_users(&target.id, &source.id)
         .await
@@ -566,4 +577,14 @@ async fn merge_local_users_combines_distinct_usernames_across_three_servers() {
     assert!(mappings
         .iter()
         .any(|m| m.server_id == s3.id && m.auth.username() == "david3"));
+
+    let moved_libs: String = sqlx::query_scalar(
+        "SELECT library_ids FROM user_library_limits WHERE user_id = ? AND server_id = ?",
+    )
+    .bind(&target.id)
+    .bind(s2.id.as_i64())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(moved_libs, r#"["anime-s2"]"#);
 }

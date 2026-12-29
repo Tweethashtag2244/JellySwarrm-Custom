@@ -1,5 +1,5 @@
 //! Limit which libraries of each server a user sees, under `/ui/libraries/access`.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use askama::Template;
 use axum::{
@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::{
     domain::user_id::UserId,
-    libraries::{models::UserServerLibraryPolicy, service::normalize_library_id},
+    libraries::service::{normalize_library_id, LimitsByServer},
     servers::Server,
     ui::{
         admin::protection::{
@@ -28,24 +28,19 @@ use crate::{
 #[derive(Template)]
 #[template(path = "admin/library_access.html")]
 struct LibraryAccessTemplate {
-    limited: Vec<LimitedUser>,
+    limited: Vec<ListedUser>,
     /// Users who see everything, offered for limiting.
-    unlimited: Vec<UnlimitedUser>,
+    unlimited: Vec<ListedUser>,
     selected: Option<SelectedUser>,
     saved: bool,
     ui_route: String,
 }
 
-struct LimitedUser {
+struct ListedUser {
     id: UserId,
     username: String,
+    /// Where they are limited.
     server_names: String,
-    selected: bool,
-}
-
-struct UnlimitedUser {
-    id: UserId,
-    username: String,
     selected: bool,
 }
 
@@ -119,26 +114,19 @@ async fn access_page(
     let mut limited = Vec::new();
     let mut unlimited = Vec::new();
     for user in &users {
-        let is_selected = selected.as_ref().is_some_and(|s| s.id == user.id);
-        if let Some(server_ids) = restricted.get(&user.id) {
-            limited.push(LimitedUser {
-                id: user.id.clone(),
-                username: user.original_username.clone(),
-                server_names: servers
-                    .iter()
-                    .filter(|server| server_ids.contains(&server.id))
-                    .map(|server| server.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                selected: is_selected,
-            });
-        } else {
-            unlimited.push(UnlimitedUser {
-                id: user.id.clone(),
-                username: user.original_username.clone(),
-                selected: is_selected,
-            });
-        }
+        let limits = restricted.get(&user.id);
+        let limits_on = |server: &&Server| limits.is_some_and(|on| on.contains(&server.id));
+        let server_names = servers.iter().filter(limits_on).map(|s| s.name.as_str());
+        let list = match limits {
+            Some(_) => &mut limited,
+            None => &mut unlimited,
+        };
+        list.push(ListedUser {
+            id: user.id.clone(),
+            username: user.original_username.clone(),
+            server_names: server_names.collect::<Vec<_>>().join(", "),
+            selected: selected.as_ref().is_some_and(|s| s.id == user.id),
+        });
     }
 
     Ok(render(LibraryAccessTemplate {
@@ -160,9 +148,9 @@ async fn server_access(
         .user_authorization
         .list_server_mappings(user_id)
         .await?;
-    let mut policies = state
+    let mut limits = state
         .virtual_library_service
-        .list_user_library_policies(user_id)
+        .configured_limits(user_id)
         .await?;
     let discovered = state
         .virtual_library_service
@@ -179,10 +167,9 @@ async fn server_access(
         if !mappings.iter().any(|m| m.server_id == server.id) {
             continue;
         }
-        let UserServerLibraryPolicy {
-            allow_all_libraries: allow_all,
-            allowed_library_ids: mut allowed_ids,
-        } = policies.remove(&server.id).unwrap_or_default();
+        let limit = limits.remove(&server.id).flatten();
+        let allow_all = limit.is_none();
+        let mut allowed_ids = limit.unwrap_or_default();
         // Already sorted by name.
         let libraries: Vec<LibraryOption> = discovered
             .iter()
@@ -248,23 +235,25 @@ pub(crate) async fn save_library_access(
     Path(user_id): Path<UserId>,
     body: String,
 ) -> Response {
-    let (submitted, params) = parse_policies_and_params(&body);
+    let (submitted, params) = parse_limits_and_params(&body);
     let existing = match state
         .virtual_library_service
-        .list_user_library_policies(&user_id)
+        .configured_limits(&user_id)
         .await
     {
-        Ok(policies) => policies,
+        Ok(limits) => limits,
         Err(error) => {
             return UiError::failed("Failed to load library access")(error).into_response()
         }
     };
 
-    let default_policy = UserServerLibraryPolicy::default();
-    let changed: HashMap<ServerId, UserServerLibraryPolicy> = submitted
+    let changed: LimitsByServer = submitted
         .into_iter()
-        .filter(|(server_id, policy)| {
-            !policy_equals(existing.get(server_id).unwrap_or(&default_policy), policy)
+        .filter(|(server_id, limit)| {
+            !limit_equals(
+                existing.get(server_id).and_then(Option::as_ref),
+                limit.as_ref(),
+            )
         })
         .collect();
 
@@ -284,12 +273,11 @@ pub(crate) async fn save_library_access(
     if !changed.is_empty() {
         if let Err(error) = state
             .virtual_library_service
-            .set_user_library_policies(&user_id, &changed)
+            .set_library_limits(&user_id, &changed)
             .await
         {
             return UiError::failed("Failed to save library access")(error).into_response();
         }
-        state.catalog_snapshots.invalidate_all();
     }
 
     access_page(&state, Some(user_id), true)
@@ -300,53 +288,46 @@ pub(crate) async fn save_library_access(
 /// Reads `access_<server>=all|selected` and `library_<server>=<library>`, plus
 /// all form parameters (including per-server admin password fields).
 /// Servers without an `access` field stay untouched.
-fn parse_policies_and_params(
-    body: &str,
-) -> (
-    HashMap<ServerId, UserServerLibraryPolicy>,
-    HashMap<String, String>,
-) {
+fn parse_limits_and_params(body: &str) -> (LimitsByServer, HashMap<String, String>) {
     let server_id = |key: &str, prefix: &str| {
         let id = key.strip_prefix(prefix)?.parse().ok()?;
         Some(ServerId::new(id))
     };
-    let mut policies: HashMap<ServerId, UserServerLibraryPolicy> = HashMap::new();
+    let mut limits = LimitsByServer::new();
     let mut libraries = Vec::new();
     let mut params = HashMap::new();
     for (key, value) in url::form_urlencoded::parse(body.as_bytes()) {
         if let Some(server) = server_id(&key, "access_") {
-            policies.entry(server).or_default().allow_all_libraries = value == "all";
+            limits.insert(server, (value != "all").then(BTreeSet::new));
         } else if let Some(server) = server_id(&key, "library_") {
             libraries.push((server, value.clone()));
         }
         params.insert(key.into_owned(), value.into_owned());
     }
     for (server, library) in libraries {
-        if let Some(policy) = policies.get_mut(&server) {
+        if let Some(Some(allowed)) = limits.get_mut(&server) {
             let normalized = normalize_library_id(library.trim());
             if !normalized.is_empty() {
-                policy.allowed_library_ids.insert(normalized);
+                allowed.insert(normalized);
             }
         }
     }
-    (policies, params)
+    (limits, params)
 }
 
-fn normalized_library_set(ids: &HashSet<String>) -> HashSet<String> {
+fn normalized_library_set(ids: &BTreeSet<String>) -> BTreeSet<String> {
     ids.iter()
         .map(|id| normalize_library_id(id.trim()))
         .filter(|id| !id.is_empty())
         .collect()
 }
 
-fn policy_equals(a: &UserServerLibraryPolicy, b: &UserServerLibraryPolicy) -> bool {
-    if a.allow_all_libraries != b.allow_all_libraries {
-        return false;
+fn limit_equals(existing: Option<&BTreeSet<String>>, submitted: Option<&BTreeSet<String>>) -> bool {
+    match (existing, submitted) {
+        (None, None) => true,
+        (Some(a), Some(b)) => normalized_library_set(a) == normalized_library_set(b),
+        _ => false,
     }
-    if a.allow_all_libraries {
-        return true;
-    }
-    normalized_library_set(&a.allowed_library_ids) == normalized_library_set(&b.allowed_library_ids)
 }
 
 #[cfg(test)]
@@ -401,7 +382,7 @@ mod tests {
             .server_storage
             .add_server(
                 "HomeBox",
-                "http://127.0.0.1:1",
+                "http://home.test",
                 100,
                 MediaStreamingMode::Proxy,
             )
@@ -411,7 +392,7 @@ mod tests {
             .server_storage
             .add_server(
                 "FriendVault",
-                "http://127.0.0.1:2",
+                "http://friend.test",
                 50,
                 MediaStreamingMode::Redirect,
             )
@@ -447,9 +428,9 @@ mod tests {
                 },
                 DiscoveredLibrary {
                     server_id: friend_id,
-                    original_library_id: "shows-1".into(),
-                    name: "Shows".into(),
-                    collection_type: "tvshows".into(),
+                    original_library_id: "docs-1".into(),
+                    name: "Documentaries".into(),
+                    collection_type: "movies".into(),
                 },
             ])
             .await
@@ -460,20 +441,19 @@ mod tests {
             .create_user("alice", &"pw".into())
             .await
             .unwrap();
-        state
-            .user_authorization
-            .add_server_mapping(&alice.id, &home, "alice", &"p1".into())
-            .await
-            .unwrap();
-        state
-            .user_authorization
-            .add_server_mapping(&alice.id, &friend, "alice", &"p2".into())
-            .await
-            .unwrap();
-
         let bob = state
             .user_authorization
             .create_user("bob", &"pw".into())
+            .await
+            .unwrap();
+        state
+            .user_authorization
+            .add_server_mapping(&alice.id, &home, "alice-home", &"p1".into())
+            .await
+            .unwrap();
+        state
+            .user_authorization
+            .add_server_mapping(&alice.id, &friend, "alice-friend", &"p2".into())
             .await
             .unwrap();
         state
@@ -838,18 +818,15 @@ mod tests {
         );
         let after_failed_both = state
             .virtual_library_service
-            .list_user_library_policies(&ansh.id)
+            .configured_limits(&ansh.id)
             .await
             .unwrap();
         assert!(after_failed_both
             .get(&casavault_id)
-            .is_none_or(|p| p.allow_all_libraries));
-        assert!(
-            !after_failed_both
-                .get(&apollo_id)
-                .unwrap()
-                .allow_all_libraries
-        );
+            .is_none_or(Option::is_none));
+        assert!(after_failed_both
+            .get(&apollo_id)
+            .is_some_and(Option::is_some));
 
         let ok_both = body_text(
             save_library_access(
@@ -863,24 +840,13 @@ mod tests {
         assert!(ok_both.contains("Saved"));
         let after_ok_both = state
             .virtual_library_service
-            .list_user_library_policies(&ansh.id)
+            .configured_limits(&ansh.id)
             .await
             .unwrap();
-        assert!(
-            !after_ok_both
-                .get(&casavault_id)
-                .unwrap()
-                .allow_all_libraries
-        );
         assert_eq!(
-            after_ok_both
-                .get(&casavault_id)
-                .unwrap()
-                .allowed_library_ids,
-            HashSet::from(["anime-1".to_string()])
+            after_ok_both.get(&casavault_id).and_then(Option::as_ref),
+            Some(&BTreeSet::from(["anime-1".to_string()]))
         );
-        assert!(after_ok_both
-            .get(&apollo_id)
-            .is_none_or(|p| p.allow_all_libraries));
+        assert!(after_ok_both.get(&apollo_id).is_none_or(Option::is_none));
     }
 }

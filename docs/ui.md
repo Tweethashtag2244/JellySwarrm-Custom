@@ -27,6 +27,13 @@ To connect your Jellyfin servers to Jellyswarrm, follow these steps:
 
 5. Click **Add** to save the server.  
 
+The **Status** column shows whether a server is online. Hover over it, or over one of the icons beside it, for details:
+
+- **Lightning bolt** – A WebSocket is connected, so the server announces changes right away.
+- **Arrows** – There is no WebSocket, and the details say why. While the server is in use, Jellyswarrm looks for changes every 5 minutes instead (`catalog_cache_fresh_secs`). If the server is behind a reverse proxy, check that this passes WebSockets on.
+- **Plug** – Not connected, or about to connect.
+- **Shield** – The server is [federated](#federated-servers).
+
 You can change the streaming mode for an existing server directly from the server list. To remove a server, simply click the **Delete** button next to the one you want to remove.  
 
 #### Federated Servers
@@ -182,7 +189,8 @@ Everyone sees all libraries of their mapped servers. To hide some from a user,
 open **User access** on the **Libraries** page, choose the user, click the
 libraries they should not see and press **Save**. With **All libraries**, ones
 added to that server later are visible too; with **Selected only** they stay
-hidden until you select them. Only limited users are listed.
+hidden until you select them. Users only see their own playlists if **Playlists**
+is selected too. Only limited users are listed.
 
 **My Media** shows each mapped server separately. Recently viewed folders and
 counts appear when the page opens. Uncached servers load independently, and

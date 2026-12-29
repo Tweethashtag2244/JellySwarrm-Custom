@@ -507,18 +507,8 @@ impl UserAuthorizationService {
                 .execute(&mut *tx)
                 .await?;
             sqlx::query(
-                "INSERT OR IGNORE INTO user_server_library_policies (user_id, server_id, allow_all_libraries, updated_at) \
-                 SELECT ?, server_id, allow_all_libraries, updated_at FROM user_server_library_policies \
-                 WHERE user_id = ? AND server_id = ?",
-            )
-            .bind(&target_id)
-            .bind(&source_id)
-            .bind(server_id)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "INSERT OR IGNORE INTO user_server_allowed_libraries (user_id, server_id, original_library_id) \
-                 SELECT ?, server_id, original_library_id FROM user_server_allowed_libraries \
+                "INSERT OR IGNORE INTO user_library_limits (user_id, server_id, library_ids) \
+                 SELECT ?, server_id, library_ids FROM user_library_limits \
                  WHERE user_id = ? AND server_id = ?",
             )
             .bind(&target_id)
@@ -535,6 +525,7 @@ impl UserAuthorizationService {
             .await?;
 
         tx.commit().await?;
+        crate::persistence::epochs::LIBRARIES.bump();
         self.session_changes.send_replace(());
         let _ = self.library_changes.send((target_id.to_string(), None));
         let _ = self.library_changes.send((source_id.to_string(), None));

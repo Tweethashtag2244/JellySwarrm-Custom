@@ -1641,4 +1641,112 @@ mod tests {
             StatusCode::OK
         );
     }
+
+    #[tokio::test]
+    async fn merge_section_stays_outside_add_user_and_account_edits_and_merges_work() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let state = AdapterFixture::new(pool, AppConfig::default())
+            .await
+            .management;
+
+        let s1_id = state
+            .server_storage
+            .add_server(
+                "HomeBox",
+                "http://home.test",
+                100,
+                MediaStreamingMode::Proxy,
+            )
+            .await
+            .unwrap();
+        let s2_id = state
+            .server_storage
+            .add_server(
+                "FriendVault",
+                "http://friend.test",
+                50,
+                MediaStreamingMode::Redirect,
+            )
+            .await
+            .unwrap();
+        let s1 = state
+            .server_storage
+            .get_server_by_id(s1_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let s2 = state
+            .server_storage
+            .get_server_by_id(s2_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let page_html = html(users_page(State(state.clone())).await).await;
+        let add_start = page_html.find("<section id=\"add-user\"").unwrap();
+        let add_end = add_start + page_html[add_start..].find("</section>").unwrap();
+        let add_section = &page_html[add_start..add_end];
+        assert_eq!(add_section.matches("name=\"username\"").count(), 1);
+        assert!(page_html.contains("<section id=\"merge-users\""));
+        assert!(!add_section.contains("merge-users"));
+
+        let dave = state
+            .user_authorization
+            .create_user("dave", &"old-pw".into())
+            .await
+            .unwrap();
+        let dav = state
+            .user_authorization
+            .create_user("Dav", &"other-pw".into())
+            .await
+            .unwrap();
+        state
+            .user_authorization
+            .add_server_mapping(&dave.id, &s1, "dave_home", &"p1".into())
+            .await
+            .unwrap();
+        state
+            .user_authorization
+            .add_server_mapping(&dav.id, &s2, "Dav_friend", &"p2".into())
+            .await
+            .unwrap();
+
+        let updated = html(
+            update_user_account(
+                State(state.clone()),
+                Path(dave.id.to_string()),
+                "username=David&new_password=new-pw".to_string(),
+            )
+            .await,
+        )
+        .await;
+        assert!(updated.contains("David"));
+        assert!(state
+            .user_authorization
+            .get_user_by_credentials("David", &"new-pw".into())
+            .await
+            .unwrap()
+            .is_some());
+
+        let merged = html(
+            merge_from_user(
+                State(state.clone()),
+                Path(dave.id.to_string()),
+                format!("source_user_id={}", dav.id),
+            )
+            .await,
+        )
+        .await;
+        assert!(merged.contains("HomeBox"));
+        assert!(merged.contains("FriendVault"));
+        assert!(merged.contains("dave_home"));
+        assert!(merged.contains("Dav_friend"));
+        assert!(state
+            .user_authorization
+            .get_user_by_id(&dav.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
 }
